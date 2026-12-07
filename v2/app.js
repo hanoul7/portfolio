@@ -364,7 +364,8 @@
       <div class="m-title"><span>v1 데이터 가져오기</span>
         <button class="btn btn-ghost btn-sm" onclick="App.closeImport()">닫기</button></div>
       <div style="font-size:12px;color:var(--text2);line-height:1.6;margin-bottom:12px">
-        현재 보유(평단·수량)를 <b>기초잔고(OPEN)</b>로, 올해 실현 수익금을 <b>보정(ADJUST)</b>으로 가져옵니다.
+        현재 보유(평단·수량) → <b>기초잔고</b>, 올해 실현 수익금 → <b>보정</b>,
+        작년말 평가금액 → <b>연간 정산 기준값</b>, 올해 순입출금 → <b>수익률 분모</b>로 가져옵니다.
         과거 거래 이력은 v1에 그대로 보존됩니다.</div>
       ${hasV1 ? `<button class="btn btn-primary" style="width:100%;margin-bottom:8px" onclick="App.importFromLocal()">이 브라우저의 v1 데이터 불러오기</button>` : '<div class="hint" style="margin-bottom:8px">이 브라우저에 v1 데이터가 없습니다 — 백업 파일을 선택하세요</div>'}
       <input type="file" id="imp-file" accept=".json" style="display:none" onchange="App.importFromFile(this)" />
@@ -393,7 +394,10 @@
   function previewImport(data) {
     const evts = Ledger.importV1(data);
     if (evts.length === 0) { $('imp-preview').innerHTML = '<div class="err">가져올 데이터가 없습니다</div>'; return; }
-    pendingImport = { evts, data };
+    const yas = Array.isArray(data.yearAccounts) ? data.yearAccounts : [];
+    const baselineTotal = yas.reduce((s, a) => s + (a.yearEndEval > 0 ? a.yearEndEval : 0), 0);
+    const netFlow = yas.reduce((s, a) => s + (a.yearNetFlow || 0), 0);
+    pendingImport = { evts, data, baselineTotal, netFlow };
     const opens = evts.filter(e => e.type === 'OPEN');
     const adjs = evts.filter(e => e.type === 'ADJUST');
     $('imp-preview').innerHTML = `
@@ -401,14 +405,30 @@
       <table class="prev"><tr><th>종목</th><th>계좌</th><th>수량</th><th>평단</th></tr>
         ${opens.map(e => `<tr><td>${esc(e.name)}</td><td>${esc(e.acct) || '—'}</td><td>${e.qty.toLocaleString()}</td><td>${e.price.toLocaleString()}${e.market === 'US' ? ' $' : ''}</td></tr>`).join('')}
         ${adjs.map(e => `<tr><td>올해 실현손익 이월</td><td>${esc(e.acct)}</td><td colspan="2">${fmtSign(e.amount)}원</td></tr>`).join('')}
+        ${baselineTotal > 0 ? `<tr><td>작년말 총자산 → ${YEAR}년 정산 기준값</td><td colspan="3">${fmt(baselineTotal)}원</td></tr>` : ''}
+        ${netFlow ? `<tr><td>올해 순입출금 → 수익률 분모</td><td colspan="3">${fmtSign(netFlow)}원</td></tr>` : ''}
       </table>
+      ${baselineTotal > 0 ? '' : `<div class="hint" style="margin-top:6px">참고: v1의 📊 손익 계좌에 '작년말 평가금액'을 입력해두면 연간 정산 기준값까지 함께 가져옵니다</div>`}
       <button class="btn btn-primary" style="width:100%;margin-top:12px" onclick="App.confirmImport()">이대로 확정 (${opens.length}종목)</button>`;
   }
   function confirmImport() {
     if (!pendingImport) return;
+    if (Ledger.load().length > 0) {
+      if (!confirm('v2 원장에 기존 기록이 있습니다.\n중복을 막기 위해 기존 원장을 비우고 새로 가져옵니다.\n\n계속할까요?')) return;
+      Ledger.importAll({ version: 2, ledger: [] });
+    }
     const r = Ledger.addEvents(pendingImport.evts);
     if (!r.ok) { alert('가져오기 실패:\n' + r.errors.map(e => e.msg).join('\n')); return; }
-    if (pendingImport.data.appKey) { settings.kisKey = pendingImport.data.appKey; settings.kisSecret = pendingImport.data.appSecret; saveSettings(); }
+    if (pendingImport.data.appKey) { settings.kisKey = pendingImport.data.appKey; settings.kisSecret = pendingImport.data.appSecret; }
+    // 작년말 총자산 → 연간 정산 기준값, 올해 순입출금 → 분모 플로우 (연중 중간 시점 가정)
+    if (pendingImport.baselineTotal > 0 && typeof Snapshots !== 'undefined') {
+      Snapshots.setBaseline(`${YEAR - 1}-12-31`, pendingImport.baselineTotal);
+    }
+    if (pendingImport.netFlow) {
+      settings.extraFlows = settings.extraFlows || [];
+      settings.extraFlows.push({ ts: `${YEAR}-06-30`, amount: pendingImport.netFlow });
+    }
+    saveSettings();
     pendingImport = null;
     closeImport();
     refresh();
