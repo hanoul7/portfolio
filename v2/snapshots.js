@@ -98,6 +98,13 @@
     return true;
   }
 
+  // 수기 기준값 저장 (예: 전년말 총자산 — v1/증권사 값으로 올해 정산 잇기)
+  function setBaseline(date, total) {
+    const snaps = load();
+    snaps[date] = { total, stocks: total, cash: 0, manual: true };
+    persist();
+  }
+
   // 그해의 날짜순 시리즈 [{date, total}]
   function series(year) {
     const snaps = load();
@@ -134,9 +141,17 @@
         if (d > startDate && d <= endDate) flows.push({ ts: d, amount: f.amount });
       }
     }
+    // 수기 입출금 보정 (설정에서 입력 — 원장 밖에서 일어난 올해 입출금을 분모에 반영)
+    try {
+      const extra = (JSON.parse(localStorage.getItem('v2_settings') || '{}').extraFlows) || [];
+      for (const f of extra) {
+        const d = (f.ts || '').slice(0, 10);
+        if (d > startDate && d <= endDate && typeof f.amount === 'number') flows.push({ ts: d, amount: f.amount });
+      }
+    } catch (e) {}
     const dz = Ledger.dietz(startValue, liveTotal, flows, startDate, endDate);
     return { year, startDate, startValue, endValue: liveTotal, gain: dz.gain, rate: dz.rate, denom: dz.denom };
   }
 
-  global.Snapshots = { ensure, series, yearStats, completedDay, computeTotal, pickClose, _load: load };
+  global.Snapshots = { ensure, series, yearStats, completedDay, computeTotal, pickClose, setBaseline, _load: load };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -417,6 +417,10 @@
   // ── 설정 ──
   function openSettings() {
     $('settings-overlay').classList.add('open');
+    const blDate = `${YEAR - 1}-12-31`;
+    const snaps = (typeof Snapshots !== 'undefined') ? Snapshots._load() : {};
+    const blPrefill = snaps[blDate] && snaps[blDate].manual ? Math.round(snaps[blDate].total).toLocaleString() : '';
+    const flows = settings.extraFlows || [];
     $('settings-modal').innerHTML = `
       <div class="m-title"><span>설정·데이터</span>
         <button class="btn btn-ghost btn-sm" onclick="App.closeSettings()">닫기</button></div>
@@ -424,18 +428,60 @@
       <button class="btn btn-ghost" style="width:100%;margin-bottom:8px" onclick="App.exportV2()">💾 내보내기 (백업 JSON)</button>
       <input type="file" id="v2-file" accept=".json" style="display:none" onchange="App.importV2File(this)" />
       <button class="btn btn-ghost" style="width:100%;margin-bottom:8px" onclick="document.getElementById('v2-file').click()">📂 가져오기 (v2 백업)</button>
-      <button class="btn btn-ghost" style="width:100%;margin-bottom:14px" onclick="App.undoSave()">↩ 직전 저장 되돌리기</button>
-      <div class="field"><div class="f-label">KIS 앱키 (선택 — 향후 시세·연동용)</div>
-        <input id="set-key" value="${esc(settings.kisKey || '')}" /></div>
-      <div class="field"><div class="f-label">KIS 시크릿</div>
-        <input id="set-secret" type="password" value="${esc(settings.kisSecret || '')}" /></div>
-      <button class="btn btn-primary" style="width:100%" onclick="App.saveSettingsForm()">저장</button>`;
+      <button class="btn btn-ghost" style="width:100%" onclick="App.undoSave()">↩ 직전 저장 되돌리기</button>
+
+      <div style="border-top:1px solid var(--border);margin:14px 0 0;padding-top:12px">
+        <div style="font-size:12px;font-weight:700;margin-bottom:8px">연간 정산 기준값 — 올해를 연초부터 계산하기</div>
+        <div class="row2">
+          <div><div class="f-label">기준일 (전년 말)</div><input type="date" id="bl-date" value="${blDate}" /></div>
+          <div><div class="f-label">그 시점 총자산 (원)</div><input id="bl-total" inputmode="numeric" value="${blPrefill}" placeholder="예: 850,000,000" /></div>
+        </div>
+        <div class="hint" style="color:var(--text3)">증권사 기준 작년 말 평가금액(현금 포함). 저장하면 ${YEAR}년 손익·연수익률이 연초부터 계산됩니다.</div>
+        <div class="f-label" style="margin-top:10px">올해 입출금 보정 (수익률 분모용 · 선택)</div>
+        <div class="row3">
+          <input type="date" id="fl-date" value="${YEAR}-06-30" />
+          <input id="fl-amount" inputmode="numeric" placeholder="입금+ / 출금−" />
+          <button class="btn btn-ghost btn-sm" onclick="App.addFlow()">추가</button>
+        </div>
+        ${flows.map((f, i) => `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;font-family:var(--mono);padding:5px 2px;color:var(--text2)">
+          <span>${f.ts} · ${fmtSign(f.amount)}원</span>
+          <button class="btn btn-ghost btn-sm" onclick="App.delFlow(${i})">✕</button></div>`).join('')}
+      </div>
+
+      <div style="border-top:1px solid var(--border);margin:14px 0 0;padding-top:12px">
+        <div class="field"><div class="f-label">KIS 앱키 (선택 — 향후 시세·연동용)</div>
+          <input id="set-key" value="${esc(settings.kisKey || '')}" /></div>
+        <div class="field"><div class="f-label">KIS 시크릿</div>
+          <input id="set-secret" type="password" value="${esc(settings.kisSecret || '')}" /></div>
+      </div>
+      <button class="btn btn-primary" style="width:100%;margin-top:4px" onclick="App.saveSettingsForm()">저장</button>`;
   }
   function closeSettings() { $('settings-overlay').classList.remove('open'); }
+  function addFlow() {
+    const ts = $('fl-date').value;
+    const amount = parseFloat(String($('fl-amount').value).replace(/,/g, ''));
+    if (!ts || !Number.isFinite(amount) || amount === 0) return;
+    settings.extraFlows = settings.extraFlows || [];
+    settings.extraFlows.push({ ts, amount });
+    saveSettings();
+    openSettings();
+  }
+  function delFlow(i) {
+    (settings.extraFlows || []).splice(i, 1);
+    saveSettings();
+    openSettings();
+  }
   function saveSettingsForm() {
     settings.kisKey = $('set-key').value.trim();
     settings.kisSecret = $('set-secret').value.trim();
-    saveSettings(); closeSettings();
+    saveSettings();
+    const blTotal = parseFloat(String($('bl-total').value).replace(/,/g, ''));
+    const blDate = $('bl-date').value;
+    if (blDate && Number.isFinite(blTotal) && blTotal > 0 && typeof Snapshots !== 'undefined') {
+      Snapshots.setBaseline(blDate, blTotal);
+    }
+    closeSettings();
+    render();
   }
   function exportV2() {
     const blob = new Blob([JSON.stringify(Ledger.exportAll(), null, 2)], { type: 'application/json' });
@@ -482,7 +528,7 @@
   global.App = {
     refresh, showView, openTrade, closeTrade, addRow, delRow, setRow, setAcct, resolveTicker, saveTrade,
     editEvent, deleteEvent, openImport, closeImport, importFromLocal, importFromFile, confirmImport,
-    openSettings, closeSettings, saveSettingsForm, exportV2, importV2File, undoSave,
+    openSettings, closeSettings, saveSettingsForm, exportV2, importV2File, undoSave, addFlow, delFlow,
   };
 
   render();

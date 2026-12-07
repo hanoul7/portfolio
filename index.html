@@ -999,19 +999,12 @@ function calcYearGain() {
   const totalCurPnl = Object.values(acctMap).reduce((s, a) => s + (a.eval - a.cost), 0);
   const totalYearEndPnl = yearAccounts.reduce((s, a) => s + (a.yearEndPnl || 0), 0);
   const totalRealized = yearAccounts.reduce((s, a) => s + (a.realized || 0), 0);
-  let totalFxGain = 0;
-  for (const ya of yearAccounts) {
-    if (ya.yearEndFx > 0) {
-      for (const s of pf) {
-        if (s.acct === ya.name && s.market === 'US') {
-          const p = px[s.id];
-          if (p) totalFxGain += (p.priceLocal || 0) * s.qty * (usdkrw - ya.yearEndFx);
-        }
-      }
-    }
-  }
-  const yearGain = (totalCurPnl - totalYearEndPnl) + totalRealized + totalFxGain;
-  return { yearGain, acctMap, totalCurPnl, totalYearEndPnl, totalRealized, totalFxGain };
+  // 주의: 미국주식 평가손익(eval−cost)에는 환율 변동이 이미 포함됨
+  // (priceKrw = 현재가×현재환율, cost = 평단×매입환율). 작년말 손익액도 당시 환율
+  // 기준이므로 (현재 평가손익 − 작년말 손익액)이 올해 환차익까지 담고 있다.
+  // → 환차익을 별도로 더하면 이중 계산 (환율 상승기에 손익 과대 표시되던 버그)
+  const yearGain = (totalCurPnl - totalYearEndPnl) + totalRealized;
+  return { yearGain, acctMap, totalCurPnl, totalYearEndPnl, totalRealized };
 }
 
 // 금년 매도(실현)분의 매입원가(원화)를 계좌별로 복원 — 손익율 분모에 사용
@@ -2031,17 +2024,8 @@ function renderList() {
     let groupBorder = 'var(--border2)';
     if (ya) {
       const curPnl = stat.eval - stat.cost;
-      // 환차익: US종목의 (현재환율 - 작년말환율) × 달러평가
-      let fxGain = 0;
-      if (ya.yearEndFx > 0) {
-        for (const s of stocks) {
-          if (s.market === 'US') {
-            const p = px[s.id];
-            if (p) fxGain += (p.priceLocal || 0) * s.qty * (usdkrw - ya.yearEndFx);
-          }
-        }
-      }
-      const yg = (curPnl - (ya.yearEndPnl || 0)) + (ya.realized || 0) + fxGain;
+      // 환차익은 curPnl에 이미 포함 (priceKrw가 현재환율 환산) — 별도 가산 금지
+      const yg = (curPnl - (ya.yearEndPnl || 0)) + (ya.realized || 0);
       const yCls = yg >= 0 ? 'up' : 'down';
       // 분모 = 현재 보유원가 + 올해 실현분 매입원가
       const yDenom = stat.cost + (realizedCostMap[key] || 0);
@@ -2329,7 +2313,7 @@ function renderSummary() {
     let html = '';
     const ygResult = calcYearGain();
     if (ygResult) {
-      const { yearGain, acctMap, totalFxGain } = ygResult;
+      const { yearGain, acctMap } = ygResult;
       const cls = yearGain >= 0 ? 'up' : 'down';
       // 분모 = 현재 보유원가 + 올해 실현분 매입원가
       const totalRealizedCost = Object.values(realizedCostByAcct()).reduce((s, c) => s + c, 0);
@@ -2346,16 +2330,8 @@ function renderSummary() {
         const am = acctMap[ya.name];
         if (!am) continue;
         const curPnl = am.eval - am.cost;
-        let acctFx = 0;
-        if (ya.yearEndFx > 0) {
-          for (const s of pf) {
-            if (s.acct === ya.name && s.market === 'US') {
-              const p = px[s.id];
-              if (p) acctFx += (p.priceLocal || 0) * s.qty * (usdkrw - ya.yearEndFx);
-            }
-          }
-        }
-        const acctYearGain = (curPnl - (ya.yearEndPnl || 0)) + (ya.realized || 0) + acctFx;
+        // 환차익은 curPnl에 이미 포함 — 별도 가산 금지 (이중 계산 버그 수정)
+        const acctYearGain = (curPnl - (ya.yearEndPnl || 0)) + (ya.realized || 0);
         // 수수료·세금 모두 양도익(양수)에 대해서만 적용
         if (acctYearGain > 0) {
           if (ya.feeRate > 0) totalFee += acctYearGain * (ya.feeRate / 100);
