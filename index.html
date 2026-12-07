@@ -917,8 +917,14 @@ let xauUsd = 0;
 let goldPremium = parseFloat(localStorage.getItem('gold_premium') || '1.02');
 let silverPremium = parseFloat(localStorage.getItem('silver_premium') || '1.0');
 // US 전일비 기준 — 'kst1530'(기본): 전일 KST 15:30 시점 가격 / 'lastClose': 항상 직전 정규장 종가 (한국 HTS 방식)
-let usBaselineMode = localStorage.getItem('us_baseline_mode') || 'kst1530';
+let usBaselineMode = localStorage.getItem('us_baseline_mode') || 'lastClose';
 if (usBaselineMode === 'kst9am') { usBaselineMode = 'kst1530'; localStorage.setItem('us_baseline_mode', 'kst1530'); }
+// HTS 기준(전일 정규장 종가)으로 1회 전환 — 미국주식 등락이 HTS와 일치하도록
+if (!localStorage.getItem('us_baseline_migrated_hts')) {
+  usBaselineMode = 'lastClose';
+  localStorage.setItem('us_baseline_mode', 'lastClose');
+  localStorage.setItem('us_baseline_migrated_hts', '1');
+}
 let yearAccounts = JSON.parse(localStorage.getItem('year_accounts') || '[]');
 let journalLog = JSON.parse(localStorage.getItem('pf_journal') || '[]');
 let dailyPnl = JSON.parse(localStorage.getItem('pf_daily_pnl') || '[]');
@@ -1750,6 +1756,35 @@ function openInvestorFlowDetail(code) {
 function closeInvestorFlowDetail() { document.getElementById('investor-flow-modal').classList.remove('open'); }
 
 // ── 전체 새로고침 ──
+// ── v2 검증 시세 어댑터(quote2)로 KR/US 일괄 조회 → v1 px 형식 변환 ──
+// 전 종목+환율을 서버리스 1회 호출로: 네이버 우선·서버 캐시 30초·실패 시 생략(멈춤 없음)
+async function fetchBatchQuote2(krJobs, usJobs) {
+  const out = {};
+  const keys = [...krJobs.map(j => j.ticker + ':KR'), ...usJobs.map(j => j.ticker + ':US')];
+  if (keys.length === 0) return out;
+  keys.push('USDKRW:FX');
+  try {
+    const r = await fetch('/api/quote2?symbols=' + encodeURIComponent(keys.join(',')));
+    const d = await r.json();
+    const q = d.quotes || {};
+    const fx = q['USDKRW:FX'];
+    if (fx && fx.price > 0) usdkrw = fx.price;
+    for (const j of krJobs) {
+      const v = q[j.ticker + ':KR'];
+      if (!v || !(v.price > 0)) continue;
+      const chg = v.prevClose > 0 ? ((v.price - v.prevClose) / v.prevClose) * 100 : 0;
+      out['KR:' + j.ticker] = { priceKrw: v.price, priceLocal: v.price, prevClose: v.prevClose || v.price, changeRatio: chg, name: v.name || null };
+    }
+    for (const j of usJobs) {
+      const v = q[j.ticker + ':US'];
+      if (!v || !(v.price > 0)) continue;
+      const chg = v.prevClose > 0 ? ((v.price - v.prevClose) / v.prevClose) * 100 : 0;
+      out['US:' + j.ticker] = { priceKrw: v.price * (usdkrw || 0), priceLocal: v.price, prevClose: v.prevClose || v.price, changeRatio: chg, name: v.name || null, marketState: v.state };
+    }
+  } catch (e) { console.log('[quote2] batch fail', e); }
+  return out;
+}
+
 async function refreshAll() {
   if (refreshing) return;
   refreshing = true;
@@ -1776,13 +1811,12 @@ async function refreshAll() {
     }
   }
 
-  // 시장별 병렬 조회 (KR은 KIS 초당 제한 때문에 2개씩 병렬)
+  // 시장별 분류
   const krJobs = jobs.filter(j => j.market === 'KR');
   const usJobs = jobs.filter(j => j.market === 'US');
   const goldJobs = jobs.filter(j => j.market === 'GOLD');
   const silverJobs = jobs.filter(j => j.market === 'SILVER');
 
-  // US + GOLD + SILVER + MANUAL 병렬 → 완료 즉시 렌더링
   const applyCache = () => {
     for (const s of pf) {
       const p = cache[s.market + ':' + s.ticker];
@@ -1790,24 +1824,18 @@ async function refreshAll() {
     }
     render();
   };
-  const usGoldPromise = Promise.all([
-    ...usJobs.map(j => fetchUS(j.ticker).then(p => { cache['US:' + j.ticker] = p; })),
+
+  // KR+US+환율: quote2 배치 1회 (KIS 초당 제한·종목당 개별 호출 제거 → 갱신 매끄러움)
+  const quotePromise = fetchBatchQuote2(krJobs, usJobs)
+    .then(entries => { Object.assign(cache, entries); applyCache(); });
+  // 금/은/수기 병렬
+  const etcPromise = Promise.all([
     ...goldJobs.map(j => fetchGold().then(p => { cache['GOLD:' + j.ticker] = p; })),
     ...silverJobs.map(j => fetchSilver().then(p => { cache['SILVER:' + j.ticker] = p; })),
     ...manualJobs.map(j => Promise.resolve()),
   ]).then(applyCache);
 
-  // KR은 5개씩 병렬 (KIS API 초당 20회 제한 내) → 배치마다 렌더링
-  const krPromise = (async () => {
-    for (let i = 0; i < krJobs.length; i += 5) {
-      const batch = krJobs.slice(i, i + 5);
-      const results = await Promise.all(batch.map(j => fetchKR(j.ticker, tok)));
-      batch.forEach((j, idx) => { cache['KR:' + j.ticker] = results[idx]; });
-      applyCache();
-    }
-  })();
-
-  await Promise.all([usGoldPromise, krPromise]);
+  await Promise.all([quotePromise, etcPromise]);
 
   for (const s of pf) {
     const p = cache[s.market + ':' + s.ticker];
@@ -4845,6 +4873,30 @@ function importData(e) {
 }
 
 // ── 모달 바깥 클릭으로 닫기 ──
+// ── 30초 자동 시세 갱신 (v2 방식 — 가격만 가볍게, 화면 보일 때만) ──
+setInterval(async () => {
+  if (document.visibilityState !== 'visible' || refreshing || pf.length === 0) return;
+  const uniq = {};
+  for (const s of pf) {
+    if ((s.market === 'KR' || s.market === 'US') && !uniq[s.market + ':' + s.ticker]) {
+      uniq[s.market + ':' + s.ticker] = { market: s.market, ticker: s.ticker };
+    }
+  }
+  const jobs = Object.values(uniq);
+  if (jobs.length === 0) return;
+  const entries = await fetchBatchQuote2(jobs.filter(j => j.market === 'KR'), jobs.filter(j => j.market === 'US'));
+  let changed = false;
+  for (const s of pf) {
+    const p = entries[s.market + ':' + s.ticker];
+    if (p) { px[s.id] = { ...(px[s.id] || {}), ...p }; changed = true; }
+  }
+  if (changed) {
+    render();
+    const t = document.getElementById('update-time');
+    if (t) t.textContent = new Date().toTimeString().slice(0, 5);
+  }
+}, 30000);
+
 ['add-modal','edit-modal','api-modal','year-modal','chart-modal','journal-modal','today-detail-modal','chart-zoom-modal','investor-flow-modal'].forEach(id => {
   const el = document.getElementById(id);
   let downOnOverlay = false;
