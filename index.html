@@ -1980,7 +1980,7 @@ function renderList() {
   }
 
   // 금년 실현분 매입원가 (손익율 분모 = 현재 보유원가 + 올해 실현분 원가)
-  const realizedCostMap = realizedCostByAcct();
+  // (금년손익율 분모는 작년말 평가금액 기반으로 변경 — realizedCostByAcct는 미사용)
 
   // 계좌를 비중(평가액) 순으로 정렬
   groupKeys.sort((a, b) => (acctStats[b]?.eval || 0) - (acctStats[a]?.eval || 0));
@@ -2055,8 +2055,9 @@ function renderList() {
       // 환차익은 curPnl에 이미 포함 (priceKrw가 현재환율 환산) — 별도 가산 금지
       const yg = (curPnl - (ya.yearEndPnl || 0)) + (ya.realized || 0);
       const yCls = yg >= 0 ? 'up' : 'down';
-      // 분모 = 현재 보유원가 + 올해 실현분 매입원가
-      const yDenom = stat.cost + (realizedCostMap[key] || 0);
+      // 분모 = 작년말 평가금액 + 올해 순입출금 (시드 기준) — 미입력 시 보유원가로 대체
+      // (기존 '보유원가+올해 매도원가 누적'은 회전매매 시 분모가 중복 팽창하던 문제)
+      const yDenom = ya.yearEndEval > 0 ? ya.yearEndEval + (ya.yearNetFlow || 0) : stat.cost;
       const yPct = yDenom > 0 ? (yg / yDenom) * 100 : 0;
       const intensity = Math.min(Math.abs(yPct) / 30, 1);
       const alpha = (0.03 + intensity * 0.10).toFixed(2);
@@ -2343,9 +2344,11 @@ function renderSummary() {
     if (ygResult) {
       const { yearGain, acctMap } = ygResult;
       const cls = yearGain >= 0 ? 'up' : 'down';
-      // 분모 = 현재 보유원가 + 올해 실현분 매입원가
-      const totalRealizedCost = Object.values(realizedCostByAcct()).reduce((s, c) => s + c, 0);
-      const totalAcctCost = Object.values(acctMap).reduce((s, a) => s + a.cost, 0) + totalRealizedCost;
+      // 분모 = Σ(작년말 평가금액 + 올해 순입출금), 미입력 계좌는 보유원가로 대체
+      const totalAcctCost = Object.entries(acctMap).reduce((s, [name, a]) => {
+        const ya = yearAccounts.find(x => x.name === name);
+        return s + (ya && ya.yearEndEval > 0 ? ya.yearEndEval + (ya.yearNetFlow || 0) : a.cost);
+      }, 0);
       const yearPctVal = totalAcctCost > 0 ? (yearGain / totalAcctCost) * 100 : 0;
       const intensity = Math.min(Math.abs(yearPctVal) / 30, 1);
       const alpha = (0.06 + intensity * 0.18).toFixed(2);
@@ -2867,6 +2870,16 @@ function renderYearAccounts() {
     return `
     <div style="margin-bottom:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">
       <div style="font-size:13px;font-weight:700;color:var(--text1);margin-bottom:6px">${acc.name}${hasUS ? ' <span style="font-size:9px;font-weight:400;color:var(--up)">USD</span>' : ''}</div>
+      <div style="display:flex;gap:6px;margin-bottom:6px">
+        <div style="flex:1">
+          <div style="font-size:10px;color:var(--text3);margin-bottom:2px">작년말 평가금액 (분모 기준)</div>
+          <input type="text" data-comma value="${acc.yearEndEval ? acc.yearEndEval.toLocaleString() : ''}" placeholder="예: 1,500,000,000" data-ya="${i}" data-field="yearEndEval" inputmode="numeric" style="width:100%;box-sizing:border-box;font-family:var(--mono);font-size:13px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--text1)" />
+        </div>
+        <div style="flex:1">
+          <div style="font-size:10px;color:var(--text3);margin-bottom:2px">올해 순입출금 (입금+/출금−)</div>
+          <input type="text" data-comma value="${acc.yearNetFlow ? acc.yearNetFlow.toLocaleString() : ''}" placeholder="0" data-ya="${i}" data-field="yearNetFlow" inputmode="numeric" style="width:100%;box-sizing:border-box;font-family:var(--mono);font-size:13px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--text1)" />
+        </div>
+      </div>
       <div style="display:flex;gap:6px;margin-bottom:6px">
         <div style="flex:1">
           <div style="font-size:10px;color:var(--text3);margin-bottom:2px">작년말 손익액</div>
