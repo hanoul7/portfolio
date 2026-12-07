@@ -1039,6 +1039,33 @@ function realizedCostByAcct() {
   return map;
 }
 
+// ── 올해 순투입 근사 (거래기록 기준: 매수금액 − 매도금액, 원화) ──
+// 매도 대금이 계좌 밖으로 나갔다고 간주하는 근사치. 회전매매(매도→재매수)는
+// 서로 상쇄되어 분모를 왜곡하지 않음. 전제: 올해 거래기록이 빠짐없이 있을 것.
+function journalNetFlowThisYear(acctName) {
+  const yr = new Date().getFullYear();
+  let net = 0;
+  for (const e of journalLog) {
+    if (!e.date || parseInt(e.date.slice(0, 4), 10) !== yr) continue;
+    for (const t of (e.trades || [])) {
+      if ((t.acct || '') !== (acctName || '')) continue;
+      const fx = t.market === 'US' ? (t.avgFx > 0 ? t.avgFx : (usdkrw || 0)) : 1;
+      const amt = (t.price || 0) * (t.qty || 0) * fx;
+      if (t.type === 'buy') net += amt;
+      else if (t.type === 'sell') net -= amt;
+    }
+  }
+  return Math.round(net);
+}
+
+// 손익 계좌 모달: '거래기록 기준' 계산값을 순입출금 칸에 채움
+function fillNetFlow(i) {
+  const ya = yearAccounts[i];
+  if (!ya) return;
+  const el = document.querySelector(`[data-ya="${i}"][data-field="yearNetFlow"]`);
+  if (el) el.value = journalNetFlowThisYear(ya.name).toLocaleString();
+}
+
 // ── 금년손익 일별 스냅샷 ──
 function snapshotDailyPnl() {
   const result = calcYearGain();
@@ -2878,6 +2905,7 @@ function renderYearAccounts() {
         <div style="flex:1">
           <div style="font-size:10px;color:var(--text3);margin-bottom:2px">올해 순입출금 (입금+/출금−)</div>
           <input type="text" data-comma value="${acc.yearNetFlow ? acc.yearNetFlow.toLocaleString() : ''}" placeholder="0" data-ya="${i}" data-field="yearNetFlow" inputmode="numeric" style="width:100%;box-sizing:border-box;font-family:var(--mono);font-size:13px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--text1)" />
+          <div style="font-size:9px;color:var(--accent);margin-top:2px;cursor:pointer" onclick="fillNetFlow(${i})">거래기록 기준 ≈ ${fmtSign(journalNetFlowThisYear(acc.name))}원 — 탭하여 적용</div>
         </div>
       </div>
       <div style="display:flex;gap:6px;margin-bottom:6px">
