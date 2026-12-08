@@ -7,6 +7,7 @@
 //
 // 이벤트 스키마 (공통: id, type, ts, acct, memo?, src?)
 //   OPEN     { market, ticker, name, qty, price(=평단), fx? }  기초잔고
+//   OPEN_CASH{ amount }                                        기초현금(예수금) — 플로우 아님
 //   BUY      { market, ticker, name, qty, price, fx? }         매수
 //   SELL     { market, ticker, name, qty, price, fx? }         매도
 //   DEPOSIT  { amount }                                        입금(원)
@@ -22,7 +23,7 @@
   const LS_KEY = 'v2_ledger';
   const LS_PREV = 'v2_ledger_prev';
 
-  const TYPES = ['OPEN', 'BUY', 'SELL', 'DEPOSIT', 'WITHDRAW', 'DIVIDEND', 'ADJUST'];
+  const TYPES = ['OPEN', 'OPEN_CASH', 'BUY', 'SELL', 'DEPOSIT', 'WITHDRAW', 'DIVIDEND', 'ADJUST'];
   const TRADE_TYPES = ['OPEN', 'BUY', 'SELL'];
 
   // ── 유틸 ──
@@ -140,6 +141,11 @@
           }
           break;
         }
+        case 'OPEN_CASH':
+          // 기초현금: 총자산에 현금을 포함시키는 시작값. 입출금 플로우가 아님(분모에 안 들어감)
+          a.cash += e.amount;
+          a.cashTracked = true;
+          break;
         case 'DEPOSIT':
           a.cash += e.amount; a.cashTracked = true;
           a.flowsExternal.push({ ts: e.ts, amount: e.amount });
@@ -183,6 +189,9 @@
       }
       if (['DEPOSIT', 'WITHDRAW', 'DIVIDEND'].includes(e.type) && !(e.amount > 0)) {
         errors.push({ id: e.id, msg: '금액은 0보다 커야 함' });
+      }
+      if (e.type === 'OPEN_CASH' && !(typeof e.amount === 'number' && e.amount >= 0)) {
+        errors.push({ id: e.id, msg: '기초현금 금액 오류' });
       }
       if (e.type === 'ADJUST' && typeof e.amount !== 'number') {
         errors.push({ id: e.id, msg: '보정 금액 누락' });

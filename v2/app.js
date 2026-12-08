@@ -172,7 +172,7 @@
     for (const e of events) {
       const day = (e.ts || '').slice(0, 10);
       if (day !== lastDay) { html += `<div class="lg-day">${day}</div>`; lastDay = day; }
-      const label = { OPEN: '기초', BUY: '매수', SELL: '매도', DEPOSIT: '입금', WITHDRAW: '출금', DIVIDEND: '배당', ADJUST: '보정' }[e.type] || e.type;
+      const label = { OPEN: '기초', OPEN_CASH: '기초현금', BUY: '매수', SELL: '매도', DEPOSIT: '입금', WITHDRAW: '출금', DIVIDEND: '배당', ADJUST: '보정' }[e.type] || e.type;
       let main, sub;
       if (['OPEN', 'BUY', 'SELL'].includes(e.type)) {
         main = `${esc(e.name || e.ticker)} ${e.qty.toLocaleString()}주`;
@@ -252,7 +252,7 @@
       <div class="row2" style="margin-bottom:8px">
         <div><div class="f-label">구분</div>
           <select onchange="App.setRow(${i},'kind',this.value)">
-            ${['BUY|매수', 'SELL|매도', 'OPEN|기초잔고', 'DEPOSIT|입금', 'WITHDRAW|출금', 'DIVIDEND|배당', 'ADJUST|실현손익 보정']
+            ${['BUY|매수', 'SELL|매도', 'OPEN|기초잔고', 'OPEN_CASH|기초현금(예수금)', 'DEPOSIT|입금', 'WITHDRAW|출금', 'DIVIDEND|배당', 'ADJUST|실현손익 보정']
               .map(o => { const [v, l] = o.split('|'); return `<option value="${v}" ${r.kind === v ? 'selected' : ''}>${l}</option>`; }).join('')}
           </select></div>
         <div><div class="f-label">계좌</div>
@@ -400,6 +400,7 @@
     pendingImport = { evts, data, baselineTotal, netFlow };
     const opens = evts.filter(e => e.type === 'OPEN');
     const adjs = evts.filter(e => e.type === 'ADJUST');
+    pendingImport.accts = [...new Set(opens.map(e => e.acct || ''))];
     $('imp-preview').innerHTML = `
       <div style="margin-top:14px;font-size:12px;color:var(--text3)">미리보기 — 확인 후 확정하세요</div>
       <table class="prev"><tr><th>종목</th><th>계좌</th><th>수량</th><th>평단</th></tr>
@@ -409,6 +410,10 @@
         ${netFlow ? `<tr><td>올해 순입출금 → 수익률 분모</td><td colspan="3">${fmtSign(netFlow)}원</td></tr>` : ''}
       </table>
       ${baselineTotal > 0 ? '' : `<div class="hint" style="margin-top:6px">참고: v1의 📊 손익 계좌에 '작년말 평가금액'을 입력해두면 연간 정산 기준값까지 함께 가져옵니다</div>`}
+      <div style="margin-top:12px;font-size:11px;color:var(--text3)">계좌별 현재 예수금(현금) — <b style="color:var(--text2)">실현손익이 총자산·연간 손익에 포함되게 하는 핵심 입력</b> (메리츠 앱의 예수금 참조)</div>
+      ${pendingImport.accts.map((a, idx) => `<div class="row2" style="margin-top:6px;align-items:center">
+        <div style="font-size:12px;color:var(--text2)">${esc(a) || '미지정'}</div>
+        <input id="imp-cash-${idx}" inputmode="numeric" placeholder="예수금 (원)" /></div>`).join('')}
       <button class="btn btn-primary" style="width:100%;margin-top:12px" onclick="App.confirmImport()">이대로 확정 (${opens.length}종목)</button>`;
   }
   function confirmImport() {
@@ -417,7 +422,16 @@
       if (!confirm('v2 원장에 기존 기록이 있습니다.\n중복을 막기 위해 기존 원장을 비우고 새로 가져옵니다.\n\n계속할까요?')) return;
       Ledger.importAll({ version: 2, ledger: [] });
     }
-    const r = Ledger.addEvents(pendingImport.evts);
+    // 계좌별 예수금 입력 → 기초현금 이벤트 (실현손익이 총자산에 포함되는 핵심)
+    const allEvts = [...pendingImport.evts];
+    (pendingImport.accts || []).forEach((a, idx) => {
+      const el = $(`imp-cash-${idx}`);
+      const amt = el ? parseFloat(String(el.value).replace(/,/g, '')) : NaN;
+      if (Number.isFinite(amt) && amt > 0) {
+        allEvts.push({ type: 'OPEN_CASH', ts: today(), acct: a, amount: Math.round(amt), src: 'v1', memo: '가져오기 시점 예수금' });
+      }
+    });
+    const r = Ledger.addEvents(allEvts);
     if (!r.ok) { alert('가져오기 실패:\n' + r.errors.map(e => e.msg).join('\n')); return; }
     if (pendingImport.data.appKey) { settings.kisKey = pendingImport.data.appKey; settings.kisSecret = pendingImport.data.appSecret; }
     // 작년말 총자산 → 연간 정산 기준값, 올해 순입출금 → 분모 플로우 (연중 중간 시점 가정)
