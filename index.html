@@ -1066,6 +1066,31 @@ function fillNetFlow(i) {
   if (el) el.value = journalNetFlowThisYear(ya.name).toLocaleString();
 }
 
+// ── 올해 실현손익 (거래기록 기준, 기준점 확정분 반영) ──
+// 기준점이 올해 확정돼 있으면: 확정값 + 기준점 이후 매도 실현손익 합.
+// 없으면 올해 전체 매도 실현손익 합. (v1에 매도를 기록할 때만 정확)
+function journalRealizedThisYear(acctName) {
+  const yr = new Date().getFullYear();
+  const baseActive = journalBaseline && String(journalBaseline.date || '').startsWith(String(yr));
+  const baseIds = baseActive ? new Set(journalBaseline.entryIds || []) : null;
+  let sum = baseActive ? Math.round(journalBaseline.realizedByAcct?.[acctName || ''] || 0) : 0;
+  for (const e of journalLog) {
+    if (!e.date || parseInt(e.date.slice(0, 4), 10) !== yr) continue;
+    if (baseIds && baseIds.has(e.id)) continue;
+    for (const t of (e.trades || [])) {
+      if (t.type === 'sell' && (t.acct || '') === (acctName || '') && t.realized) sum += t.realized;
+    }
+  }
+  return Math.round(sum);
+}
+
+function fillRealized(i) {
+  const ya = yearAccounts[i];
+  if (!ya) return;
+  const el = document.querySelector(`[data-ya="${i}"][data-field="realized"]`);
+  if (el) el.value = journalRealizedThisYear(ya.name).toLocaleString();
+}
+
 // ── 금년손익 일별 스냅샷 ──
 function snapshotDailyPnl() {
   const result = calcYearGain();
@@ -2916,6 +2941,7 @@ function renderYearAccounts() {
         <div style="flex:1">
           <div style="font-size:10px;color:var(--text3);margin-bottom:2px">금년 실현 수익금</div>
           <input type="text" data-comma value="${acc.realized ? acc.realized.toLocaleString() : ''}" placeholder="0" data-ya="${i}" data-field="realized" inputmode="numeric" style="width:100%;box-sizing:border-box;font-family:var(--mono);font-size:13px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--text1)" />
+          <div style="font-size:9px;color:var(--accent);margin-top:2px;cursor:pointer" onclick="fillRealized(${i})">거래기록 기준 ≈ ${fmtSign(journalRealizedThisYear(acc.name))}원 — 탭하여 적용</div>
         </div>
         ${fxField}
       </div>
