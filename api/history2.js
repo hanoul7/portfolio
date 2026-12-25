@@ -1,23 +1,26 @@
-// /api/history2 — 일별 종가 이력 (스냅샷 백필·연간 곡선용)
-// GET /api/history2?symbols=005930:KR,AAPL:US,USDKRW:FX&days=400
+// /api/history2 — 일별 종가 이력 (연말 정산 종가·스냅샷 백필·연간 곡선용)
+// GET /api/history2?symbols=005930:KR,AAPL:US,USDKRW:FX&days=400[&fresh=1]
 // 응답: { histories: { key: { closes: {"YYYY-MM-DD": close} } | {error} } }
-// KR = 네이버 fchart(수년간 안정), US/FX = 야후 일봉. 캐시 10분.
+// KR = 네이버 fchart(수년간 안정) → 안 되면 야후(.KS/.KQ), US/FX = 야후 일봉.
+// 캐시 10분 (fresh=1이면 캐시를 쓰지 않고 새로 받는다). 한 종목은 길어도 9초 안에 끝난다.
 
 const cache = new Map();
 const TTL = 10 * 60 * 1000;
+const WAIT = 4500;
 
-function fetchWithTimeout(url, ms) {
+// 본문을 다 읽을 때까지를 제한 시간 안에 끝낸다 (응답이 중간에 멈춰도 끝없이 기다리지 않게)
+async function get(url, read) {
   const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), ms);
-  return fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctl.signal })
-    .finally(() => clearTimeout(t));
+  const t = setTimeout(() => ctl.abort(), WAIT);
+  try {
+    return await read(await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctl.signal }));
+  } finally { clearTimeout(t); }
 }
 
-async function krHistory(code, days) {
-  const r = await fetchWithTimeout(
-    `https://fchart.stock.naver.com/sise.nhn?symbol=${code}&timeframe=day&count=${days}&requestType=0`, 6000);
-  if (!r.ok) throw new Error('naver ' + r.status);
-  const text = await r.text();
+async function naverHistory(code, days) {
+  const text = await get(
+    `https://fchart.stock.naver.com/sise.nhn?symbol=${code}&timeframe=day&count=${days}&requestType=0`,
+    r => { if (!r.ok) throw new Error('naver ' + r.status); return r.text(); });
   const closes = {};
   const re = /data="(\d{8})\|[\d.]*\|[\d.]*\|[\d.]*\|([\d.]+)\|/g;
   let m;
@@ -29,14 +32,12 @@ async function krHistory(code, days) {
   return { closes };
 }
 
-async function yahooHistory(symbol, days) {
+async function yahooHistory(symbol, days, hosts = ['query1', 'query2']) {
   const range = days > 365 ? '2y' : '1y';
   let lastErr;
-  for (const host of ['query1', 'query2']) {
+  for (const host of hosts) {
     try {
-      const r = await fetchWithTimeout(
-        `https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=${range}`, 6000);
-      const d = await r.json();
+      const d = await get(`https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=${range}`, r => r.json());
       const res = d?.chart?.result?.[0];
       const ts = res?.timestamp, cl = res?.indicators?.quote?.[0]?.close;
       if (!ts || !cl) throw new Error('no data');
@@ -54,10 +55,21 @@ async function yahooHistory(symbol, days) {
   throw lastErr || new Error('yahoo failed');
 }
 
-async function getHistory(key, days) {
+const lastDay = h => Object.keys(h.closes).sort().pop();
+
+async function krHistory(code, days) {
+  try { return await naverHistory(code, days); } catch (e) {
+    // 코스피(.KS)와 코스닥(.KQ) 중 최근까지 값이 있는 쪽 (시장을 옮긴 종목은 옛 쪽에 지난 값만 남아 있다)
+    const got = (await Promise.all(['.KS', '.KQ'].map(s => yahooHistory(code + s, days, ['query1']).catch(() => null)))).filter(Boolean);
+    if (!got.length) throw e;
+    return got.sort((a, b) => lastDay(a) < lastDay(b) ? 1 : -1)[0];
+  }
+}
+
+async function getHistory(key, days, fresh) {
   const ck = key + '|' + days;
   const hit = cache.get(ck);
-  if (hit && Date.now() - hit.t < TTL) return hit.data;
+  if (!fresh && hit && Date.now() - hit.t < TTL) return hit.data;
   const [sym, market] = key.split(':');
   let data;
   try {
@@ -77,7 +89,7 @@ export default async function handler(req, res) {
   if (!raw) return res.status(400).json({ error: 'symbols required' });
   const days = Math.min(parseInt(req.query.days, 10) || 400, 730);
   const keys = [...new Set(raw.split(',').map(s => s.trim()).filter(Boolean))].slice(0, 60);
-  const results = await Promise.all(keys.map(k => getHistory(k, days).then(d => [k, d])));
+  const results = await Promise.all(keys.map(k => getHistory(k, days, !!req.query.fresh).then(d => [k, d])));
   res.setHeader('Cache-Control', 's-maxage=300');
   return res.json({ histories: Object.fromEntries(results) });
 }
