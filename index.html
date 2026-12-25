@@ -925,7 +925,8 @@ let pf = [];
 let px = {};
 let token = '';
 let tokenExp = 0;
-let usdkrw = 1380;
+let usdkrw = 1380;      // 환율을 받아오기 전에 쓰는 임시 값
+let fxLive = false;     // 실제 환율을 받아왔는지 — 임시 값이 거래 기록에 저장되지 않도록
 let appKey = '';
 let appSecret = '';
 let refreshing = false;
@@ -965,8 +966,7 @@ async function init() {
   migrateManualKrStocks();  // 한글명으로 잘못 들어간 수기 종목 → KR 종목코드 자동 전환 (비동기)
   render();
   updateHeaderHeight();
-  const rateBefore = usdkrw;
-  fetchRate().then(() => { fetchIndices(); if (migrateUsRealizedKRW(usdkrw !== rateBefore)) render(); });
+  fetchRate().then(() => { fetchIndices(); if (migrateUsRealizedKRW(fxLive)) render(); });
   fetchBondYields();
   fetchInvestorFlows();
   if (appKey && appSecret) {
@@ -1049,6 +1049,24 @@ window.addEventListener('pageshow', syncFromOtherWindow);
 window.addEventListener('focus', syncFromOtherWindow);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncFromOtherWindow(); });
 
+// 확인창이 떠 있는 동안 다른 창에서 저장한 내용은, 창이 닫히고 잠깐 지나야 읽을 수 있다
+const afterDialog = () => new Promise(r => setTimeout(() => { pullFromStorage(); r(); }, 30));
+const dataStamp = () => ['pf_kis', 'pf_journal', 'year_accounts', 'pf_journal_baseline'].map(k => storeRaw[k]).join('\n');
+// 확인창·입력창의 답을 돌려준다 (취소면 null). 답하는 사이 데이터가 바뀌었으면 아무것도 하지 않고 다시 누르게 한다
+// — 다른 창에서 넣은 거래를 지우지 않도록
+async function freshly(dialog) {
+  const before = dataStamp(), answer = dialog();
+  if (answer === null || answer === false) return null;
+  await afterDialog();
+  if (dataStamp() === before) return answer;
+  alert('답하는 사이 저장된 내용이 바뀌어, 아직 아무것도 고치지 않았습니다.\n새 내용을 보고 다시 눌러 주세요.');
+  render();
+  if (document.getElementById('journal-modal').classList.contains('open') && journalView !== 'trade') renderJournalContent();
+  return null;
+}
+const confirmFresh = msg => freshly(() => confirm(msg));
+const promptFresh = (msg, value) => freshly(() => prompt(msg, value));
+
 function save() { writeStore('pf_kis', pf); }
 function saveJournal() { writeStore('pf_journal', journalLog); }
 function saveDailyPnl() { writeStore('pf_daily_pnl', dailyPnl); }
@@ -1075,8 +1093,13 @@ function applyNames(names) {
 //   type 'adjust'             : 직접 맞춘 수량 (그 시점의 수량·평단·환율을 qty/price/avgFx로 못박음)
 //   noEffect                  : 이미 지금 수량에 들어 있는 거래 — 기록만 남기고 수량은 그대로
 //                               ('adjust' 직접 맞춘 수량 / 'base' 기준점 / 'open' 종목 추가로 넣은 수량에 포함)
+//   inAdj                     : noEffect가 'adjust'일 때 그 거래가 들어 있던 '수량 맞춤' 기록의 id
 //   noPnl                     : 확정한 실현손익에도 이미 들어 있는 거래 (기준점 이전)
-//   after                     : 같은 날 먼저 저장된 '보유보다 많이 판' 매도보다 나중에 산 매수면 그 매도 기록의 id ('' = 먼저 산 것)
+//   after                     : 같은 날 보유보다 많이 판 매도가 먼저 저장돼 있을 때, 이 매수보다 먼저 판 매도들의 이름(tidOf). [] = 모두 이 매수 뒤에 판 것
+//   seq                       : 이미 저장된 기록에 나중에 더한 거래의 저장 순서 (없으면 기록 id가 저장 순서)
+//   tid                       : 고친 기록의 거래에 붙는 이름. 줄을 지우거나 순서가 바뀌어도 after가 같은 거래를 가리키도록
+//   typedAt                   : 이 종목의 수량을 기록 없이 직접 넣은 날 ('종목 추가'). 이 날까지의 거래를 나중에 넣으면 이미 들어 있는지 묻는다
+//   fxGuess                   : 거래일 환율을 받지 못해 임시 환율로 저장한 미국 거래
 //   cost                      : 매도 원가가 직전 평단과 다를 때 (매수를 나중에 기록한 경우)
 const QTY_EPS = 1e-6;
 const cleanQty = q => { const r = Math.round((q || 0) * 1e6) / 1e6; return Math.abs(r) < QTY_EPS ? 0 : r; };
@@ -1094,10 +1117,11 @@ const fmtQty = (q, m) => fmtNum(cleanQty(q)) + unitOf(m);
 const fmtPx = (v, m) => m === 'US' ? '$' + (+v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : fmt(v || 0) + '원';
 const stockLabel = p => (p.name || p.ticker) + (p.acct ? `(${p.acct})` : '');
 
-// 같은 종목은 항상 같은 코드로 ('5930' → '005930', 'XAU' → 'GOLD')
+// 같은 종목은 항상 같은 코드로 ('5930' → '005930', 'XAU' → 'GOLD'). 미국 티커는 그대로 둔다 (금 ETF 'GLD'는 금현물이 아니다)
 const canonCache = new Map();
-function canonTicker(ticker) {
+function canonTicker(ticker, market) {
   const t = String(ticker || '').trim().toUpperCase();
+  if (market === 'US') return t;
   let c = canonCache.get(t);
   if (c === undefined) {
     const m = detectMarket(t);
@@ -1106,13 +1130,20 @@ function canonTicker(ticker) {
   }
   return c;
 }
-const posKey = (acct, ticker) => (acct || '') + '|' + canonTicker(ticker).replace(/\s+/g, '');
-const tradeKey = t => posKey(t.acct, t.ticker);
+const posKey = (acct, ticker, market) => {
+  const t = canonTicker(ticker, market).replace(/\s+/g, '');
+  return (acct || '') + '|' + (market === 'US' && /^(GOLD|SILVER)$/.test(detectMarket(t)) ? 'US:' : '') + t;
+};
+const tradeKey = t => posKey(t.acct, t.ticker, t.market);
 const holdingsOf = key => pf.filter(s => tradeKey(s) === key);
+const stockKey = t => posKey('', t.ticker, t.market);   // 계좌와 상관없이 같은 종목인지
 // 코드 없이 이름으로 저장된 종목(수기 '해성디에스')과 코드 종목(195870)은 이름이 같으면 같은 종목.
-// 코드가 둘 다 있으면 이름이 같아도 다른 종목이다 (예: GOOG / GOOGL)
+// 코드가 둘 다 있으면 이름이 같아도 다른 종목이고(예: GOOG / GOOGL), 원화 종목과 달러 종목도 합칠 수 없다
+const nameOnly = s => s.market === 'MANUAL' || (s.market === 'US' && /[가-힣]/.test(s.ticker || ''));
+const sameName = (a, b) => !!a.name && normName(a.name) === normName(b.name);
+const sameMoney = (a, b) => (a.market === 'US') === (b.market === 'US');
 const findHeld = t => holdingsOf(tradeKey(t))[0] || pf.find(s => (s.acct || '') === (t.acct || '') &&
-  (s.market === 'MANUAL' || t.market === 'MANUAL') && s.name && normName(s.name) === normName(t.name));
+  (nameOnly(s) || nameOnly(t)) && sameMoney(s, t) && sameName(s, t));
 // 지금 쓰는 계좌 전부 (전량 매도해 종목이 없는 계좌 포함)
 const acctList = () => [...new Set([...pf.map(s => s.acct), ...yearAccounts.map(a => a.name)].filter(Boolean))];
 
@@ -1132,9 +1163,9 @@ function mergeStates(a, b) {
 }
 const heldState = key => holdingsOf(key).map(stateOf).reduce(mergeStates, { ...ZERO_POS });
 
-// 계산기: s = 지금 보유, last = 마지막으로 보유했던 상태, lacks = 보유보다 많이 판 매도들, anchored = 직접 맞춤을 지났는지
+// 계산기: s = 지금 보유, last = 마지막으로 보유했던 상태, lacks = 보유보다 많이 판 매도들, anchors = 지나온 '수량 맞춤' (기록 id → 날짜)
 // base·moves = 수량을 마지막으로 확정한 때의 수량과 그 뒤의 출입 (날짜순으로 다시 따져보는 용도)
-const startAt = s => ({ s: { ...s }, last: s.qty > 0 ? { ...s } : null, lacks: [], base: s.qty, moves: [], anchored: false });
+const startAt = s => ({ s: { ...s }, last: s.qty > 0 ? { ...s } : null, lacks: [], base: s.qty, moves: [], anchors: new Map() });
 function keepPos(c, s) { c.s = { ...s }; if (s.qty > 0) c.last = { ...s }; }
 function settle(c) { c.lacks = []; c.base = c.s.qty; c.moves = []; }
 // 거래 없이 수량이 바뀐 구간 — 그때까지의 마지막 날짜 뒤에 들어오거나 나간 것으로 본다
@@ -1143,29 +1174,50 @@ function setPos(c, s) {
   if (Math.abs(qty) > QTY_EPS) c.moves.push({ date: c.moves.reduce((d, x) => x.date > d ? x.date : d, ''), gap: true, qty });
   keepPos(c, s);
 }
+// 거래 하나를 가리키는 이름. 고친 기록의 거래에는 tid로 적혀 있어, 줄을 지우거나 순서가 바뀌어도 같은 거래를 가리킨다
+const tidOf = (e, t) => t.tid || e.id + '#' + e.trades.indexOf(t);
+// 매수의 after = 같은 날 먼저 저장한 매도 가운데 이 매수보다 먼저 판 것들의 이름 (물어서 답한 매수에만 있다)
+const soldBefore = (after, sells) => after && after.length ? sells.filter(x => after.includes(tidOf(x.e, x.t))) : [];
 // 저장한 순서가 아니라 날짜순으로 늘어놓았을 때 보유보다 많이 판 수량. 기록이 빠짐없이 모이면 0이 된다.
-// 같은 날은 매수가 먼저 (어떤 매도 뒤에 산 것이라고 답한 매수는 그 매도 다음)
+// 같은 날은 매수가 먼저. 어떤 매도 뒤에 샀다고 답한 매수는 그 매도 다음에 두고, 그런 매수가 여럿이면 가장 덜 모자라는 순서로
 function shortByDate(c) {
-  const asked = new Set(c.moves.map(x => x.after).filter(Boolean));
-  const rank = x => x.gap ? 4 : x.qty > 0 ? (x.after ? 2 : 0) : asked.has(x.id) ? 1 : 3;
-  let have = c.base, short = 0;
-  for (const x of [...c.moves].sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : rank(a) - rank(b))) {
-    have += x.qty;
-    if (have < 0) { short -= have; have = 0; }
+  let now = { have: c.base, short: 0, sold: [] };
+  const go = (s, qty) => ({ ...s, have: Math.max(0, s.have + qty), short: s.short - Math.min(0, s.have + qty) });
+  const sum = list => list.reduce((n, x) => n + x.qty, 0), days = new Map();
+  for (const x of c.moves) days.has(x.date) ? days.get(x.date).push(x) : days.set(x.date, [x]);
+  for (const [, day] of [...days].sort((a, b) => a[0] < b[0] ? -1 : 1)) {
+    const sells = day.filter(x => x.id), groups = [];
+    for (const x of day.filter(x => !x.id && !x.gap)) {
+      const need = soldBefore(x.after, sells);
+      const same = groups.find(g => g.need.length === need.length && need.every(y => g.need.includes(y)));
+      if (same) same.qty += x.qty; else groups.push({ need, qty: x.qty });
+    }
+    while (groups.length > 9) { const g = groups.pop(), to = groups[groups.length - 1]; to.qty += g.qty; to.need = [...new Set([...to.need, ...g.need])]; }
+    // best[m] = m에 든 묶음까지 마쳤을 때 가장 덜 모자란 결과
+    const best = [{ ...now, sold: [] }];
+    for (let m = 0; m < 1 << groups.length; m++) groups.forEach((g, i) => {
+      if (m & 1 << i) return;
+      const out = g.need.filter(x => !best[m].sold.includes(x)), to = m | 1 << i;
+      const s = go(go({ ...best[m], sold: [...best[m].sold, ...out] }, sum(out)), g.qty);
+      if (!best[to] || s.short < best[to].short) best[to] = s;
+    });
+    now = best[best.length - 1];
+    now = go(now, sum(sells.filter(x => !now.sold.includes(x))));
+    for (const x of day) if (x.gap) now = go(now, x.qty);
   }
-  return short;
+  return now.short;
 }
 // 거래 1건 적용. 보유보다 많이 판 매도는 0에서 멈추고, 그보다 앞서 산 매수가 나중에 기록되면
 // 그 매수는 새로 늘어난 주식이 아니라 이미 판 주식으로 본다.
 // e = 그 거래가 든 기록, basis(선택) = 매도별 매입 원가를 담을 Map, onFill(선택) = 이미 판 수량을 채운 매수를 알림
-function stepTrade(c, t, { id, date }, basis, onFill) {
-  const qty = t.qty || 0;
-  // 포함돼 있던 '맞춤'이나 기준점이 지워졌으면 다시 보통 거래로 계산한다
-  const idle = t.noEffect === 'adjust' ? c.anchored : t.noEffect === 'base' ? !!journalBaseline : !!t.noEffect;
+function stepTrade(c, t, e, basis, onFill) {
+  const { id, date } = e, qty = t.qty || 0, at = t.seq || id;
+  // 포함돼 있던 '맞춤'이나 기준점이 지워졌으면 다시 보통 거래로 계산한다 (그 거래보다 늦은 날짜의 다른 '맞춤'이 남아 있으면 거기에도 들어 있다)
+  const idle = t.noEffect === 'adjust' ? c.anchors.has(t.inAdj) || [...c.anchors.values()].some(d => d >= date) : t.noEffect === 'base' ? !!journalBaseline : !!t.noEffect;
   if (t.type === 'adjust') {
     keepPos(c, { qty: cleanQty(qty), avg: t.price || 0, fx: t.avgFx || 0 });
     settle(c);
-    c.anchored = true;
+    c.anchors.set(id, date);
   } else if (t.type === 'sell') {
     if (idle) {
       if (basis) basis.set(t, { ...(c.s.qty > 0 ? c.s : c.last || ZERO_POS), qty, had: qty });
@@ -1173,8 +1225,8 @@ function stepTrade(c, t, { id, date }, basis, onFill) {
     }
     const known = { ...(c.s.qty > 0 ? c.s : ZERO_POS), had: c.s.qty };
     if (basis) basis.set(t, known);
-    if (qty > c.s.qty + QTY_EPS) c.lacks.push({ t, id, date, need: qty - c.s.qty, known });
-    c.moves.push({ id, date, qty: -qty });
+    if (qty > c.s.qty + QTY_EPS) c.lacks.push({ t, id: at, date, need: qty - c.s.qty, known });
+    c.moves.push({ id: at, date, qty: -qty, t, e });
     c.s = { ...c.s, qty: Math.max(0, cleanQty(c.s.qty - qty)) };
   } else if (t.type === 'buy' && !idle) {
     c.moves.push({ date, qty, after: t.after });
@@ -1183,14 +1235,17 @@ function stepTrade(c, t, { id, date }, basis, onFill) {
     if (open.length) {
       // 이 매수까지 날짜순으로 따져도 모자란 만큼은 아직 기록되지 않은 매수 몫으로 남긴다
       let fill = Math.min(qty, open.reduce((sum, k) => sum + k.need, 0) - shortByDate(c));
-      for (const k of [...open.filter(k => k.date >= date), ...open.filter(k => k.date < date)]) {
+      // 이 매수 뒤에 판 것부터 채운다
+      const day = c.moves.filter(x => x.id && x.date === date), sold = soldBefore(t.after, day).map(x => x.t);
+      const later = k => k.date >= date && !sold.includes(k.t);
+      for (const k of [...open.filter(later), ...open.filter(k => !later(k))]) {
         if (fill <= QTY_EPS) break;
         const n = Math.min(k.need, fill);
         Object.assign(k.known, mergeStates(k.known, { qty: n, avg: t.price, fx: t.avgFx || 0 }));
         k.need -= n;
         fill -= n;
         left -= n;
-        if (onFill) onFill({ t, qty: n, sell: k.t, id: k.id, date: k.date });
+        if (onFill) onFill({ t, qty: n, sell: k.t, date: k.date, day });
       }
     }
     if (left > QTY_EPS) keepPos(c, mergeStates(c.s, { qty: cleanQty(left), avg: t.price, fx: t.avgFx || 0 }));
@@ -1229,10 +1284,14 @@ function setCost(t, cost) {
 
 const cmpId = (a, b) => { const x = String(a || ''), y = String(b || ''); return x.length - y.length || (x < y ? -1 : x > y ? 1 : 0); };
 const bySaveOrder = log => [...log].sort((a, b) => cmpId(a.id, b.id));
+// 거래를 계산에 넣는 순서 = 저장한 순서. 이미 저장된 기록에 나중에 더한 거래는 더한 때(seq)를 따른다
+// (그 사이 직접 맞춘 수량에 더하거나 빼야 하므로)
+const cmpAt = (a, b) => cmpId(a.t.seq || a.e.id, b.t.seq || b.e.id);
+const inOrder = chain => chain.some(x => x.t.seq) ? chain.sort(cmpAt) : chain;
 function chainFor(key, log) {
   const out = [];
   for (const e of bySaveOrder(log)) for (const t of (e.trades || [])) if (t.ticker && tradeKey(t) === key) out.push({ e, t });
-  return out;
+  return inOrder(out);
 }
 // 첫 기록 직전의 보유 (종목 추가로 넣은 수량)
 function openingOf(chain, cur) {
@@ -1243,18 +1302,26 @@ function openingOf(chain, cur) {
 }
 // 지금까지의 기록을 이어보며 '기록 없이' 수량·평단이 바뀐 구간(gap)을 찾는다
 function traceChain(chain, cur) {
-  const opening = openingOf(chain, cur), c = startAt(opening);
-  const gaps = new Map(), basis = new Map();
-  for (const { e, t } of chain) {
-    if (hasSnap(t)) {
-      const snap = snapOf(t);
-      if (!samePos(c.s, snap)) gaps.set(t, { from: c.s, to: snap });
-      setPos(c, snap);
+  const opening = openingOf(chain, cur);
+  const run = plain => {
+    const c = startAt(opening), gaps = new Map(), basis = new Map();
+    for (const { e, t } of chain) {
+      if (!plain && hasSnap(t)) {
+        const snap = snapOf(t);
+        if (!samePos(c.s, snap)) gaps.set(t, { from: c.s, to: snap });
+        setPos(c, snap);
+      }
+      stepTrade(c, t, e, basis);
+      if (isBaselineLocked(e.id)) settle(c);
     }
-    stepTrade(c, t, e, basis);
-    if (isBaselineLocked(e.id)) settle(c);
-  }
-  return { opening, gaps, basis, endGap: samePos(c.s, cur) ? null : { from: c.s, to: cur } };
+    return { opening, gaps, basis, endGap: samePos(c.s, cur) ? null : { from: c.s, to: cur } };
+  };
+  const real = run(false), moved = g => Math.abs(g.to.qty - g.from.qty) > QTY_EPS;
+  if (![...real.gaps.values()].some(moved)) return real;
+  // 중간에 수량이 바뀌었다가 되돌아와 기록만 더해도 지금 수량이 되면 (종목을 지웠다 다시 넣은 경우 등) 기록만 따른다.
+  // 그래야 옛 기록을 고치거나 지울 때 그만큼 바뀐다
+  const plain = run(true);
+  return plain.endGap && moved(plain.endGap) ? real : plain;
 }
 // 기록만으로 계산한 보유. 기준점을 확정했으면 그때 보유 + 이후 기록만 더한다. 비교할 기록이 없으면 null
 function recordedOf(key, chain) {
@@ -1294,29 +1361,43 @@ function planJournalChange(newLog, changedId) {
     short: new Set(),   // 다 이어본 뒤에도 매도가 보유보다 많은 종목
     later: { count: 0, before: 0, after: 0 },   // 실현손익이 다시 계산된 다른 기록의 매도
   };
+  plan.isNew = !before;
   plan.entry = plan.log.find(e => e.id === changedId) || null;
   for (const [key, sample] of samples) planKey(plan, key, sample, changedId, !before);
-  // 다른 기록의 실현손익이 바뀌었으면 자동으로 만든 제목(…원)도 새 값으로
-  if (plan.later.count) {
-    for (const e of plan.log) {
-      const old = e.id !== changedId && journalLog.find(x => x.id === e.id);
-      if (old && old !== e && old.title === generateJournalTitle(old.trades)) e.title = generateJournalTitle(e.trades);
-    }
+  // 지금은 없는 계좌의 실현손익은 금년 합계에 들어 있지 않으므로, 그 계좌의 옛 기록을 고치거나 지울 때 더하거나 빼지 않는다
+  plan.past = plan.isNew ? [] : runCheck().gone.map(g => g.acct).filter(a => plan.realized[a] && !yearAccounts.some(y => (y.name || '') === a));
+  // (그 거래를 지금 계좌로 바꾸는 경우에는 이미 그 계좌 금액에 들어 있던 것으로 보고 차이만 더한다)
+  const now = Object.keys(plan.realized).filter(a => !plan.past.includes(a));
+  for (const acct of plan.past) {
+    if (after && now.length === 1 && !after.trades.some(t => (t.acct || '') === acct)) plan.realized[now[0]] += plan.realized[acct];
+    delete plan.realized[acct];
   }
+  if (plan.later.count) retitle(plan.log, changedId);
   return plan;
+}
+// 다른 기록의 실현손익이 바뀌었으면 자동으로 만든 제목(…원)도 새 값으로
+function retitle(log, skipId) {
+  for (const e of log) {
+    const old = e.id !== skipId && journalLog.find(x => x.id === e.id);
+    if (old && old !== e && old.title === generateJournalTitle(old.trades)) e.title = generateJournalTitle(e.trades);
+  }
 }
 
 function planKey(plan, key, sample, changedId, isNewEntry) {
   const oldChain = chainFor(key, journalLog), newChain = chainFor(key, plan.log);
   const cur = heldState(key);
-  const old = traceChain(oldChain, cur);
+  const old = traceChain(oldChain, cur), typed = typedUntil(key);
 
   // 바뀐 기록으로 처음부터 다시 이어간다
   const entries = new Map();
-  const slot = e => { if (!entries.has(e.id)) entries.set(e.id, { id: e.id, date: e.date, olds: [], news: [] }); return entries.get(e.id); };
-  for (const { e, t } of oldChain) slot(e).olds.push(t);
-  for (const { e, t } of newChain) { const x = slot(e); x.date = e.date; x.news.push(t); }
-  const order = bySaveOrder([...entries.values()]);
+  const slot = ({ e, t }) => {
+    const at = t.seq || e.id, k = e.id + '/' + at;
+    if (!entries.has(k)) entries.set(k, { id: e.id, at, date: e.date, trades: [], olds: [], news: [] });
+    return entries.get(k);
+  };
+  for (const x of oldChain) slot(x).olds.push(x.t);
+  for (const x of newChain) { const y = slot(x); y.date = x.e.date; y.trades = x.e.trades; y.news.push(x.t); }
+  const order = [...entries.values()].sort((a, b) => cmpId(a.at, b.at));
 
   const c = startAt(old.opening), basis = new Map();
   let anchor = null, passed = false;
@@ -1339,12 +1420,13 @@ function planKey(plan, key, sample, changedId, isNewEntry) {
     }
     // 이번에 추가·수정·삭제된 기록
     passed = true;
-    if (isNewEntry) { setPos(c, applyGap(c.s, old.endGap)); old.endGap = null; }
+    if (isNewEntry || (!e.olds.length && e === order[order.length - 1])) { setPos(c, applyGap(c.s, old.endGap)); old.endGap = null; }
     setPos(c, applyGap(c.s, old.gaps.get(e.olds[0])));
     const earlier = c.lacks.length;
     for (const t of e.news) {
       takeSnap(t, c.s);
-      stepTrade(c, t, e, basis, f => { if (!e.news.includes(f.sell)) plan.filled.push(f); });
+      if (typed && typed.known) t.typedAt = typed.date;
+      stepTrade(c, t, e, basis, f => { if (!e.news.includes(f.sell)) plan.filled.push({ ...f, day: f.day.filter(x => !e.news.includes(x.t)) }); });
     }
     mineShort.push(...c.lacks.slice(earlier));
     for (const o of e.olds.slice(1)) setPos(c, applyGap(c.s, old.gaps.get(o)));
@@ -1375,23 +1457,23 @@ function planKey(plan, key, sample, changedId, isNewEntry) {
   const diff = sum(newChain) - sum(oldChain), acct = sample.acct || '';
   if (diff) plan.realized[acct] = (plan.realized[acct] || 0) + diff;
   const effect = list => (list || []).reduce((n, t) => n + (t.noEffect ? 0 : t.type === 'buy' ? t.qty : t.type === 'sell' ? -t.qty : 0), 0);
-  const mine = entries.get(changedId);
+  const mine = order.filter(e => e.id === changedId);
   const held = holdingsOf(key);
   plan.positions.push({
-    key, acct, ticker: canonTicker(sample.ticker), market: sample.market, name: (held[0] && held[0].name) || sample.name || sample.ticker,
-    before: cur, after: c.s, anchor, effectChanged: !!mine && Math.abs(effect(mine.news) - effect(mine.olds)) > QTY_EPS,
+    key, acct, ticker: canonTicker(sample.ticker, sample.market), market: sample.market, name: (held[0] && held[0].name) || sample.name || sample.ticker,
+    before: cur, after: c.s, anchor, effectChanged: Math.abs(mine.reduce((n, e) => n + effect(e.news) - effect(e.olds), 0)) > QTY_EPS,
   });
 }
 
 const newPosId = () => Date.now().toString() + Math.random().toString(36).slice(2, 6);
 // 기록 id = 저장 순서. 항상 기존 기록보다 뒤가 되도록 한다
 function newEntryId() {
-  const max = journalLog.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
+  const max = journalLog.reduce((m, e) => Math.max(m, Number(e.id) || 0, ...(e.trades || []).map(t => Number(t.seq) || 0)), 0);
   return String(Math.max(Date.now(), max + 1));
 }
 // 보유 목록의 한 종목을 주어진 상태로 맞춘다 (없으면 만들고, 0이면 없애고, 둘로 나뉘어 있으면 합친다)
 function setHolding(p, st) {
-  const [first, ...rest] = holdingsOf(posKey(p.acct, p.ticker));
+  const [first, ...rest] = holdingsOf(posKey(p.acct, p.ticker, p.market));
   const drop = st.qty > 0 ? rest : [first, ...rest].filter(Boolean);
   if (drop.length) {
     pf = pf.filter(x => !drop.includes(x));
@@ -1400,7 +1482,7 @@ function setHolding(p, st) {
   if (!(st.qty > 0)) return;
   let s = first;
   if (!s) { s = { id: newPosId(), market: p.market, ticker: p.ticker, name: p.name || p.ticker, avg: 0, qty: 0, acct: p.acct || '' }; pf.push(s); }
-  s.ticker = canonTicker(s.ticker);
+  s.ticker = canonTicker(s.ticker, s.market);
   s.qty = cleanQty(st.qty);
   s.avg = st.avg;
   if (s.market === 'US' && st.fx > 0) s.avgFx = st.fx;
@@ -1435,6 +1517,7 @@ function describePlan(plan) {
   });
   for (const f of plan.filled) lines.push(`${stockLabel(f.t)} 매수 ${fmtQty(f.qty, f.t.market)}는 ${shortDate(f.date)}에 이미 판 주식으로 계산했습니다`);
   for (const [acct, d] of Object.entries(plan.realized)) if (d) lines.push(`금년 실현손익${acct ? `(${acct})` : ''} ${fmtSign(d)}원`);
+  for (const acct of plan.past || []) lines.push(`'${acct || '미지정'}'은 지금 없는 계좌라 금년 실현손익은 그대로입니다`);
   if (plan.later.count) lines.push(`다른 기록의 매도 ${plan.later.count}건도 실현손익을 다시 계산했습니다 (${fmtSign(plan.later.before)}원 → ${fmtSign(plan.later.after)}원)`);
   return lines;
 }
@@ -1442,7 +1525,7 @@ function describePlan(plan) {
 // ── 직접 맞춘 수량 ──
 // 종목 편집·수량 점검에서 수량을 직접 고치면 '수량 맞춤'으로 기록에 남긴다 — 기록과 보유가 따로 놀지 않도록
 const adjustTrade = (p, st) => ({
-  type: 'adjust', ticker: canonTicker(p.ticker), market: p.market, name: p.name || p.ticker, acct: p.acct || '',
+  type: 'adjust', ticker: canonTicker(p.ticker, p.market), market: p.market, name: p.name || p.ticker, acct: p.acct || '',
   qty: cleanQty(st.qty), price: st.avg, avgFx: st.fx || 0, realized: 0,
 });
 function recordAdjust(trades, title) {
@@ -1454,7 +1537,7 @@ const countRecords = key => journalLog.reduce((n, e) => n + (e.trades || []).fil
 const hasRecords = key => countRecords(key) > 0 || !!(journalBaseline && journalBaseline.holdings && journalBaseline.holdings[key]);
 // 기록에 남은 거래를 다른 계좌/코드로 옮긴다. to = { acct, ticker, market }. 계좌가 바뀌면 그 실현손익도 함께 옮긴다
 function moveTrades(from, to) {
-  const dest = posKey(to.acct, to.ticker), acct = to.acct || '';
+  const dest = posKey(to.acct, to.ticker, to.market), acct = to.acct || '';
   if (from === dest) return;
   for (const e of journalLog) for (const t of (e.trades || [])) {
     if (tradeKey(t) !== from) continue;
@@ -1473,21 +1556,84 @@ function moveTrades(from, to) {
   saveJournal();
   saveYear();
 }
-// 보유 종목을 다른 계좌/코드로 옮긴다. 옮긴 곳에 같은 종목이 있으면 하나로 합치고,
-// 두 기록을 이어 붙인 수량이 합친 보유와 다르면 '수량 맞춤'을 남긴다
-function moveHolding(s, to) {
-  const from = tradeKey(s), dest = posKey(to.acct, to.ticker);
+// 보유가 기록과 얼마나 맞는지: 0 맞음, 1 평단만 다름, 2 수량이 다름
+function offBy(key) {
+  const rec = recordedOf(key, chainFor(key, journalLog)), st = heldState(key);
+  return !rec || samePos(rec.s, st) ? 0 : Math.abs(rec.s.qty - st.qty) > QTY_EPS ? 2 : 1;
+}
+// 따로 이어 오던 두 종목의 기록을 저장 순서로 섞으면 어떻게 되는지 계산만 한다.
+// list = 기록마다 { t, prev: 둘을 합친 직전 보유, now: 둘을 합쳐 다시 맞춘 '수량 맞춤' }
+// filled = 한쪽에서 보유보다 많이 판 것으로 남아 있던 매도(short)를 다른 쪽 주식이 채워 줄어드는 수량, left = 그래도 채워지지 않는 수량
+function joinOf(from, dest) {
+  const sides = [from, dest].map(key => {
+    const chain = chainFor(key, journalLog);
+    return { chain, c: startAt(openingOf(chain, heldState(key))), opening: (recordedOf(key, chain) || { opening: heldState(key) }).opening };
+  });
+  // all = 기록만으로 이어 본 것, mix = 기록 없이 바뀐 구간까지 그대로 옮긴 것
+  const all = startAt(mergeStates(sides[0].opening, sides[1].opening)), mix = startAt(mergeStates(sides[0].c.s, sides[1].c.s));
+  const list = sides.flatMap((x, i) => x.chain.map(({ e, t }) => ({ e, t, me: x.c, other: sides[1 - i].c })))
+    .sort((a, b) => cmpAt(a, b) || a.e.trades.indexOf(a.t) - a.e.trades.indexOf(b.t));
+  for (const x of list) {
+    const { e, t, me, other } = x;
+    const snap = hasSnap(t) ? snapOf(t) : me.s;
+    if (!samePos(me.s, snap)) {
+      const qty = Math.max(0, cleanQty(mix.s.qty + snap.qty - me.s.qty));
+      setPos(me, snap);
+      setPos(mix, { ...mergeStates(me.s, other.s), qty });
+    }
+    x.prev = mix.s;
+    stepTrade(me, t, e);
+    if (t.type === 'adjust') x.now = mergeStates(me.s, other.s);
+    const as = x.now ? { ...t, qty: x.now.qty, price: x.now.avg, avgFx: x.now.fx } : t, locked = isBaselineLocked(e.id);
+    stepTrade(mix, as, e);
+    if (locked) { settle(me); settle(mix); } else stepTrade(all, as, e);
+  }
+  const lacks = sides.flatMap(x => x.c.lacks.filter(k => k.need > QTY_EPS)), fit = Math.max(offBy(from), offBy(dest)) < 2;
+  const filled = fit ? Math.max(0, cleanQty(heldState(from).qty + heldState(dest).qty - all.s.qty)) : 0;
+  return { list, fit, sum: all.s.qty, filled, short: new Set(lacks.map(k => k.t)), left: Math.max(0, cleanQty(lacks.reduce((n, k) => n + k.need, 0) - filled)) };
+}
+// joinOf의 결과를 기록에 적는다. 기록마다 남긴 '직전 보유'도 둘을 합친 값이어야, 합친 뒤에 옛 기록을 고치거나 지워도 맞는다
+function rejoin(join) {
+  for (const { t, prev, now } of join.list) {
+    const cost = t.type === 'sell' && (t.cost || (hasSnap(t) && { avg: t.prevAvg, fx: t.prevAvgFx || 0 }));
+    takeSnap(t, prev);
+    if (cost) setCost(t, cost);
+    if (now) Object.assign(t, { qty: now.qty, price: now.avg, avgFx: now.fx || 0 });
+  }
+  saveJournal();
+}
+// 기록 없이 직접 넣은 수량('종목 추가')에 이미 들어 있을 수 있는 거래의 마지막 날짜. 그런 수량이 없으면 null.
+// 넣은 날은 카드 id의 앞 13자리(만든 시각)로 알고, 카드가 없어지거나 합쳐져도 남도록 typedAt으로도 적어 둔다. 모르면 첫 기록의 날짜까지로 본다
+function typedUntil(key) {
+  const cur = heldState(key), chain = chainFor(key, journalLog), first = chain[0], card = holdingsOf(key)[0] || {};
+  const qty = (first ? openingOf(chain, cur) : cur).qty, made = Number(String(card.id).slice(0, 13));
+  if (!(qty > 0)) return null;
+  const mine = made > 1e12 && (!first || made < Number(first.t.seq || first.e.id)) ? localDay(new Date(made)) : '';
+  const known = [mine, card.typedAt || '', ...chain.map(x => x.t.typedAt || '')].sort().pop();
+  return { date: known || (first ? first.e.date : ''), known: !!known, qty };
+}
+// 두 종목이나 기록을 합치면 둘 중 늦은 날을 카드에 적는다
+const lastTyped = (...keys) => keys.map(k => (typedUntil(k) || { date: '' }).date).sort().pop();
+function keepTyped(key, date) { const card = holdingsOf(key)[0]; if (date && card) card.typedAt = date; }
+// 보유 종목을 다른 계좌/코드로 옮긴다. 옮긴 곳에 같은 종목이 있으면 하나로 합치고, 두 기록도 하나로 이어 붙인다.
+// 이어 붙인 기록의 합계가 합친 수량과 다르면 그 수량으로 '수량 맞춤'을 남긴다. 옮기기 전부터 안 맞던 수량은
+// 점검 화면에 그대로 남겨 둔다 (confirmed = 합친 수량이 맞다고 확인받은 경우)
+function moveHolding(s, to, confirmed) {
+  const from = tradeKey(s), dest = posKey(to.acct, to.ticker, to.market), join = from === dest ? null : joinOf(from, dest);
+  const typed = join && (heldState(dest).qty > 0 || hasRecords(dest)) ? lastTyped(from, dest) : '';
   moveTrades(from, to);
+  if (join) rejoin(join);
   for (const x of holdingsOf(from)) {
     Object.assign(x, { acct: to.acct || '', ticker: to.ticker, market: to.market });
     if (to.name) x.name = to.name;
     if (to.market !== 'MANUAL') delete x.manualPrice;
   }
-  const p = { ...to, name: to.name || s.name }, total = heldState(dest);
+  const p = { ...to, acct: to.acct || '', name: to.name || s.name }, total = heldState(dest);
   setHolding(p, total);
+  keepTyped(dest, typed);
   save();
-  const rec = recordedOf(dest, chainFor(dest, journalLog));
-  if (rec && !samePos(rec.s, total)) recordAdjust([adjustTrade(p, total)], `수량 맞춤: ${stockLabel(p)} ${fmtQty(total.qty, p.market)}`);
+  if (join && join.filled) followRecords({ ...p, key: dest, rec: recordedOf(dest, chainFor(dest, journalLog)) }, join.short);
+  else if (offBy(dest) > (confirmed ? 0 : join && join.fit ? 1 : 2)) recordAdjust([adjustTrade(p, total)], `수량 맞춤: ${stockLabel(p)} ${fmtQty(total.qty, p.market)}`);
   else syncYearAccounts();
 }
 // 사라진 기록을 가리키는 일별손익 연결 제거
@@ -1499,30 +1645,94 @@ function cleanDailyLinks() {
   return stale.length;
 }
 
+// ── 지금은 없는 계좌명으로 남은 기록 (runCheck().gone) ──
+// 옛 버전에서 계좌명을 바꾸면 거래 기록에는 옛 이름이 남았다. 그런 기록을 고치거나 지우면 실현손익이
+// 엉뚱한 곳에 더해지므로, 먼저 지금의 어느 계좌인지 정한다. 그만두면 false
+// (backedUp = 부르는 쪽에서 이미 백업한 경우)
+async function linkGoneAccts(trades, backedUp) {
+  let linked = false;
+  const show = () => { if (linked) { render(); if (journalView !== 'trade') renderJournalContent(); } };
+  for (const acct of new Set(trades.map(t => t.acct || ''))) {
+    const g = runCheck().gone.find(x => x.acct === acct);
+    if (!g || g.ok || !acctList().length) continue;
+    const to = await ask(acct ? `'${acct}' 계좌의 기록은 지금 어느 계좌 것인가요?` : '계좌를 정하지 않은 기록은 지금 어느 계좌 것인가요?', [
+      '계좌명을 바꾸기 전에 저장한 기록이라 지금 계좌와 이어져 있지 않습니다.',
+      '계좌를 고르면 이 이름으로 남은 기록을 모두 연결한 뒤 이어서 진행합니다. 연결만으로는 보유 수량과 실현손익이 바뀌지 않습니다.',
+    ], [
+      ...acctList().map(a => ({ label: `'${a}' 계좌입니다`, value: a })),
+      { label: '이제 없는 계좌입니다 (연결하지 않고 계속)', value: '' },
+      { label: '취소', value: null },
+    ]);
+    if (to === null) { show(); return false; }
+    pullFromStorage();
+    if (!to) { markGone(acct); continue; }
+    const going = linked && (undoInfo() || {}).mark === dataMark();   // 이어서 연결하는 계좌는 첫 백업 하나로 함께 되돌린다
+    if (!backedUp && !going && !await keepUndo('계좌 연결')) return false;
+    linkRecords(acct, to);
+    if (!backedUp) sealUndo();
+    linked = true;
+  }
+  show();
+  return true;
+}
+// '이제 없는 계좌'라고 답한 기록은 다시 묻지 않는다
+function markGone(acct) {
+  for (const e of journalLog) for (const t of (e.trades || [])) if ((t.acct || '') === acct) t.okGone = true;
+  saveJournal();
+}
+
 // ── 되돌리기용 백업 (한 번에 여러 데이터를 바꾸는 작업 직전) ──
-function keepUndo(label) {
-  const data = {};
-  for (const k of Object.keys(STORE)) data[k] = localStorage.getItem(k);
-  try { localStorage.setItem('pf_undo', JSON.stringify({ at: Date.now(), label, data })); return true; }
-  catch(e) { return confirm('저장 공간이 부족해 되돌리기용 백업을 만들 수 없습니다.\n백업 없이 계속할까요?'); }
+// 새 백업을 못 만들었는데 더 오래된 백업이 남아 있으면 엉뚱한 때로 돌아가므로 먼저 지운다
+function writeUndo(u) {
+  localStorage.removeItem('pf_undo');
+  try { localStorage.setItem('pf_undo', JSON.stringify(u)); return true; } catch(e) { return false; }
+}
+// more = { daily: 일별 손익까지 통째로 바꾸는 작업(가져오기), redo: 되돌리기 직전의 상태 }
+const backupNow = (label, more) => ({ at: Date.now(), label, ...more, data: Object.fromEntries(Object.keys(STORE).map(k => [k, localStorage.getItem(k)])) });
+const keepUndo = async (label, daily) => writeUndo(backupNow(label, { daily })) || !!await confirmFresh('저장 공간이 부족해 되돌리기용 백업을 만들 수 없습니다.\n백업 없이 계속할까요?');
+// 작업이 끝난 상태의 지문을 남긴다 — 그 뒤에 더 바뀐 것이 있는지 되돌릴 때 알려주기 위해
+function dataMark() {
+  const s = JSON.stringify([pf.map(x => [x.acct, x.market, x.ticker, x.qty, x.avg, x.avgFx]), journalLog, yearAccounts, journalBaseline]);
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+  return s.length + ':' + h;
+}
+function sealUndo() {
+  const u = undoInfo();
+  if (u) { try { localStorage.setItem('pf_undo', JSON.stringify({ ...u, mark: dataMark() })); } catch(e) {} }
 }
 function undoInfo() {
   try { return JSON.parse(localStorage.getItem('pf_undo') || 'null'); } catch(e) { return null; }
 }
-function undoLast() {
+async function undoLast() {
+  pullFromStorage();
   const u = undoInfo();
   if (!u) return;
-  pullFromStorage();
   const had = new Set(JSON.parse(u.data.pf_journal || '[]').map(e => e.id));
   const later = journalLog.filter(e => !had.has(e.id) && (e.trades || []).some(t => t.type !== 'adjust')).length;
-  if (!confirm(`'${u.label}' 직전 상태로 되돌릴까요?${later ? `\n\n⚠️ 그 뒤에 입력한 거래 기록 ${later}건도 함께 사라집니다.` : ''}`)) return;
-  for (const k of Object.keys(STORE)) {
-    if (u.data[k] === null || u.data[k] === undefined) localStorage.removeItem(k);
-    else localStorage.setItem(k, u.data[k]);
-  }
-  localStorage.removeItem('pf_undo');
+  // 되돌릴 작업은 거래를 새로 만들지 않으므로(가져오기·다시 적용 제외), 새 거래가 있으면 그 사이 다른 창에서 넣은 것이다
+  const more = u.mark === dataMark() && (u.daily || u.redo || !later) ? '' : `\n\n⚠️ 그 뒤에 바꾼 내용도 함께 되돌아갑니다 (${later ? `새로 입력한 거래 ${later}건, ` : ''}기록 수정, 종목 추가·편집, 계좌 금액 등).`;
+  if (!await confirmFresh(`'${u.label}' ${u.redo ? '작업을 되돌리기 전' : '직전'} 상태로 돌아갈까요?${more}`)) return;
+  const days = dailyPnl;
+  writeUndo(backupNow(u.label, { daily: u.daily, redo: !u.redo }));   // 되돌린 것을 다시 물릴 수 있게
+  const restore = () => {
+    for (const k of Object.keys(STORE)) {
+      if (u.data[k] === null || u.data[k] === undefined) localStorage.removeItem(k);
+      else localStorage.setItem(k, u.data[k]);
+    }
+  };
+  // 공간이 모자라 일부만 되돌아가지 않도록, 막히면 방금 만든 백업을 지우고 처음부터 다시 쓴다
+  try { restore(); } catch(e) { localStorage.removeItem('pf_undo'); restore(); }
   pullFromStorage();
-  journalNotice = [`'${u.label}' 직전 상태로 되돌렸습니다`];
+  if (!u.daily) {
+    // 일별 손익은 그 뒤에 쌓인 값을 그대로 두고, 되살아난 기록과의 연결만 잇는다
+    const links = new Map(dailyPnl.map(d => [d.date, d.journalId]));
+    dailyPnl = days.map(d => d.journalId || !links.get(d.date) ? d : { ...d, journalId: links.get(d.date) });
+    saveDailyPnl();
+  }
+  cleanDailyLinks();
+  sealUndo();
+  journalNotice = [`'${u.label}' ${u.redo ? '작업을 다시 적용했습니다' : '직전 상태로 되돌렸습니다'}`];
   render();
   renderJournalContent();
   refreshAll();
@@ -2158,6 +2368,7 @@ async function fetchRate() {
     const d = await r.json();
     if (d.price > 0) {
       usdkrw = d.price;
+      fxLive = true;
       const el = document.getElementById('rate-val');
       el.textContent = fmt(usdkrw) + '원';
       if (d.prevClose > 0) {
@@ -2182,6 +2393,7 @@ async function fetchRate() {
       const d = await r.json();
       if (d?.rates?.KRW) {
         usdkrw = d.rates.KRW;
+        fxLive = true;
         document.getElementById('rate-val').textContent = fmt(usdkrw) + '원';
       }
     } catch(e2) { console.error('[fetchRate] error:', e2); }
@@ -2382,7 +2594,7 @@ async function fetchBatchQuote2(krJobs, usJobs) {
     const d = await r.json();
     const q = d.quotes || {};
     const fx = q['USDKRW:FX'];
-    if (fx && fx.price > 0) usdkrw = fx.price;
+    if (fx && fx.price > 0) { usdkrw = fx.price; fxLive = true; }
     for (const j of krJobs) {
       const v = q[j.ticker + ':KR'];
       if (!v || !(v.price > 0)) continue;
@@ -3069,6 +3281,12 @@ async function lookupName() {
     nameEl.value = tick;
     hint.innerHTML = `✓ <strong style="color:var(--text)">수기입력</strong> <span style="color:var(--text3);font-size:10px">현재가를 직접 입력하세요</span>`;
     hint.style.color = '#0a8a4a';
+    // 상장 종목의 한글 이름이면 종목코드로 바꿔 시세를 자동으로 받는다 (이름이 정확히 같을 때만)
+    const hit = await resolveKrCode(tick);
+    if (hit && hit.exact && document.getElementById('f-tick').value.trim().toUpperCase() === tick) {
+      document.getElementById('f-tick').value = hit.code;
+      return lookupName();
+    }
     return;
   }
 
@@ -3135,6 +3353,14 @@ async function lookupName() {
         if (d.name) name = d.name;
       } catch(e) {}
     }
+    // 미국에 없으면 한글이 없는 국내 종목 이름(NAVER, KODEX 200)인지 찾아본다
+    if (!name) {
+      const hit = await resolveKrCode(tick);
+      if (hit && hit.exact && document.getElementById('f-tick').value.trim().toUpperCase() === tick) {
+        document.getElementById('f-tick').value = hit.code;
+        return lookupName();
+      }
+    }
   }
   if (document.getElementById('f-tick').value.trim().toUpperCase() !== tick) return;   // 조회하는 사이 다른 종목을 입력함
   if (name && name.trim()) {
@@ -3180,7 +3406,7 @@ async function addStock() {
   err.textContent = '';
   if (hasRecords(key)) {
     // 예전 기록이 있는 종목을 다시 추가 — 기록과 수량이 따로 놀지 않도록 '수량 맞춤'으로 남긴다
-    if (!confirm(`'${stockLabel(p)}'에는 예전 거래 기록이 있습니다.\n지금 보유 수량을 ${fmtQty(qty, mkt)}로 맞춰 기록에 남길까요?\n\n새로 산 것이라면 [취소]하고 '거래 기록'에서 매수로 입력해 주세요.`)) return;
+    if (!await confirmFresh(`'${stockLabel(p)}'에는 예전 거래 기록이 있습니다.\n지금 보유 수량을 ${fmtQty(qty, mkt)}로 맞춰 기록에 남길까요?\n\n새로 산 것이라면 [취소]하고 '거래 기록'에서 매수로 입력해 주세요.`)) return;
     recordAdjust([adjustTrade(p, st)], `수량 맞춤: ${stockLabel(p)} ${fmtQty(qty, mkt)} (종목 추가)`);
   } else {
     setHolding(p, st);
@@ -3224,11 +3450,11 @@ async function delStock(id) {
   const restOf = () => holdingsOf(key).filter(x => x.id !== id).map(stateOf).reduce(mergeStates, { ...ZERO_POS });
   let how = 'keep';
   if (!hasRecords(key)) {
-    if (!confirm(`'${stockLabel(s)}' ${fmtQty(s.qty, s.market)}를 목록에서 삭제할까요?`)) return;
+    if (!await confirmFresh(`'${stockLabel(s)}' ${fmtQty(s.qty, s.market)}를 목록에서 삭제할까요?`)) return;
   } else {
     how = await ask(`${stockLabel(s)} ${fmtQty(s.qty, s.market)} 삭제`, [
       '팔아서 없애는 것이라면 여기서 삭제하지 말고, 카드를 눌러 "거래 기록"에서 매도를 입력해 주세요. 그래야 실현손익이 맞습니다.',
-      n ? `이 종목에는 거래 기록 ${n}건이 있습니다.` : '이 종목은 기준점에 확정한 수량이 있습니다.',
+      n ? `이 종목에는 거래 기록 ${n}건이 있습니다. 함께 삭제한 기록은 📔 일지 → 🔍 수량 점검의 '되돌리기'로 되살릴 수 있습니다.` : '이 종목은 기준점에 확정한 수량이 있습니다.',
     ], [
       { label: '카드만 삭제 (거래 기록은 남김)', value: 'keep', main: true },
       ...(n ? [{ label: `거래 기록 ${n}건도 함께 삭제 (실현손익도 되돌림)`, value: 'all', danger: true }] : []),
@@ -3239,6 +3465,7 @@ async function delStock(id) {
     s = pf.find(x => x.id === id);
     if (!s) { render(); return; }
   }
+  if (how === 'all' && !await keepUndo('종목과 기록 삭제')) return;
   const rest = restOf();
   if (how === 'all') removeJournalTradesFor(key);
   if (hasRecords(key)) recordAdjust([adjustTrade(s, rest)], `수량 맞춤: ${stockLabel(s)} ${fmtQty(rest.qty, s.market)} (카드 삭제)`);
@@ -3247,6 +3474,7 @@ async function delStock(id) {
     save();
     syncYearAccounts();
   }
+  if (how === 'all') sealUndo();
   render();
 }
 
@@ -3392,7 +3620,7 @@ function openEditModal(id) {
   document.getElementById('edit-modal').classList.add('open');
 }
 function closeEditModal() { document.getElementById('edit-modal').classList.remove('open'); editId = null; }
-function saveEdit() {
+async function saveEdit() {
   pullFromStorage();
   const s = pf.find(x => x.id === editId);
   if (!s) { closeEditModal(); render(); return; }
@@ -3418,24 +3646,26 @@ function saveEdit() {
     err.textContent = '카드가 둘로 나뉜 종목입니다. 📔 일지의 "수량 점검"에서 먼저 하나로 합쳐 주세요'; return;
   }
   // 바꾸기 전에 전 → 후를 보여주고 확인받는다
-  if (changed && hasRecords(key)) {
+  if (changed) {
     const lines = [];
     if (st.qty !== now.qty) lines.push(`수량 ${fmtQty(now.qty, s.market)} → ${fmtQty(st.qty, s.market)}`);
     if (!nearNum(st.avg, now.avg)) lines.push(`평단 ${fmtPx(now.avg, s.market)} → ${fmtPx(st.avg, s.market)}`);
     if (!nearNum(st.fx, now.fx)) lines.push(`매입환율 ${fmtNum(now.fx)} → ${fmtNum(st.fx)}`);
-    if (!confirm(`${stockLabel(s)}\n${lines.join('\n')}\n\n증권사 잔고에 맞추는 것이면 [확인]을 눌러 주세요. 거래 기록에 '수량 맞춤'으로 남습니다.\n사고판 것이라면 [취소]하고 '거래 기록'에 입력해야 실현손익이 맞습니다.`)) return;
+    if (!await confirmFresh(`${stockLabel(s)}\n${lines.join('\n')}\n\n증권사 잔고에 맞추는 것이면 [확인]을 눌러 주세요. 거래 기록에 '수량 맞춤'으로 남습니다.\n사고판 것이라면 [취소]하고 '거래 기록'에 입력해야 실현손익이 맞습니다.`)) return;
   }
   if (acct !== oldAcct) {
-    const n = countRecords(key), there = heldState(posKey(acct, s.ticker));
+    const n = countRecords(key), dest = posKey(acct, s.ticker, s.market), there = heldState(dest), join = joinOf(key, dest), filled = changed ? 0 : join.filled;
     const pnl = journalLog.reduce((sum, e) => sum + (isBaselineLocked(e.id) ? 0 : (e.trades || []).reduce((a, t) => a + (t.type === 'sell' && tradeKey(t) === key ? t.realized || 0 : 0), 0)), 0);
     const lines = [`${s.name} ${fmtQty(st.qty, s.market)}를 '${oldAcct || '미지정'}'에서 '${acct || '미지정'}' 계좌로 옮길까요?`];
     if (n) lines.push(`· 거래 기록 ${n}건도 함께 옮깁니다${pnl ? ` (금년 실현 수익금 ${fmtSign(pnl)}원 포함)` : ''}`);
-    if (there.qty > 0) lines.push(`· '${acct || '미지정'}'에 이미 있는 ${fmtQty(there.qty, s.market)}와 합쳐 ${fmtQty(there.qty + st.qty, s.market)}가 됩니다`);
-    if (!confirm(lines.join('\n'))) return;
+    const end = `${fmtQty(there.qty + st.qty - filled, s.market)}가 됩니다`, have = `'${acct || '미지정'}'에 이미 있는 ${fmtQty(there.qty, s.market)}와`;
+    if (filled) lines.push(`· ${there.qty > 0 ? `${have} 합치고, ` : ''}보유보다 많이 판 것으로 남아 있던 매도 ${fmtQty(filled, s.market)}를 채워 ${end} (그 매도의 실현손익도 다시 계산합니다)`);
+    else if (there.qty > 0) lines.push(`· ${have} 합쳐 ${end}`);
+    if (join.left && (there.qty > 0 || hasRecords(dest))) lines.push(`⚠️ 보유보다 많이 판 것으로 남은 매도 ${fmtQty(join.left, s.market)}가 있습니다. 빠진 매수가 있으면 먼저 입력한 뒤에 옮겨 주세요`);
+    if (!await confirmFresh(lines.join('\n'))) return;
   }
   if (changed) {
-    if (hasRecords(key)) recordAdjust([adjustTrade(s, st)], `수량 맞춤: ${stockLabel(s)} ${fmtQty(st.qty, s.market)}`);
-    else { setHolding(s, st); save(); }
+    recordAdjust([adjustTrade(s, st)], `수량 맞춤: ${stockLabel(s)} ${fmtQty(st.qty, s.market)}`);
   }
   const cur = holdingsOf(key)[0];
   if (s.market === 'MANUAL') {
@@ -3593,6 +3823,8 @@ let journalTrades = []; // 거래 입력 중 임시 데이터 (밑줄로 시작�
 let journalEditing = null; // 수정 중인 entry {id, title, desc, date, time, originalEntry} 또는 null
 let journalNotice = null; // 방금 한 저장·삭제의 결과 [문장, ...] — 목록 맨 위에 보여준다
 let savingEntry = false;
+let shotBusy = 0;         // 읽고 있는 스크린샷 수
+let shotNo = 0;           // 몇 번째로 불러온 스크린샷인지 (겹쳐 찍힌 체결을 찾는 데 쓴다)
 let formToken = 0;        // 입력 화면을 열 때마다 바뀐다 — 늦게 온 조회 결과가 다른 입력에 섞이지 않도록
 let formStart = '';       // 입력 화면을 열었을 때의 내용 — 닫을 때 바뀐 것이 있는지 비교
 
@@ -3603,6 +3835,7 @@ function resetTradeForm() {
   journalEditing = null;
   journalNotice = null;
   currentFormDate = '';
+  shotBusy = 0;
   formToken++;
 }
 function formState() {
@@ -3630,10 +3863,10 @@ function closeJournalModal() {
 }
 // 바깥을 누르거나 ESC로 닫을 때 — 입력하던 거래가 말없이 사라지지 않도록 묻는다
 function dismissJournalModal() {
-  if (savingEntry) return;
-  if (journalView === 'trade' && formState() !== formStart && !confirm('입력한 내용을 저장하지 않고 닫을까요?')) return;
+  if (savingEntry || !leaveForm()) return;
   closeJournalModal();
 }
+const leaveForm = () => journalView !== 'trade' || formState() === formStart || confirm('입력한 내용을 저장하지 않고 닫을까요?');
 
 function renderJournalContent() {
   const el = document.getElementById('journal-content');
@@ -3815,7 +4048,8 @@ function startTradeInput() {
 
 function renderTradeInput(el) {
   if (!currentFormDate) currentFormDate = todayKey();
-  let html = '<div class="modal-title" style="display:flex;align-items:center;justify-content:space-between">';
+  let html = '<fieldset id="j-form" style="border:0;margin:0;padding:0;min-width:0">';   // 저장하는 동안 한꺼번에 잠근다
+  html += '<div class="modal-title" style="display:flex;align-items:center;justify-content:space-between">';
   html += `<span>${journalEditing ? '거래 수정' : '거래 기록'}</span>`;
   html += '<button onclick="cancelTradeInput()" style="font-size:12px;padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:var(--bg3);color:var(--text2);cursor:pointer">← 뒤로</button>';
   html += '</div>';
@@ -3851,7 +4085,7 @@ function renderTradeInput(el) {
   html += '<div style="display:flex;gap:8px">';
   html += `<button id="j-save" onclick="saveJournalEntry()" style="flex:1;padding:10px;border-radius:10px;border:none;background:var(--accent);color:white;font-weight:600;cursor:pointer;font-size:13px">${journalEditing ? '수정 저장' : '저장'}</button>`;
   html += '<button onclick="cancelTradeInput()" style="flex:1;padding:10px;border-radius:10px;border:1px solid var(--border);background:var(--bg3);color:var(--text2);cursor:pointer;font-size:13px">취소</button>';
-  html += '</div>';
+  html += '</div></fieldset>';
 
   el.innerHTML = html;
   refreshTradeRows();
@@ -3873,7 +4107,7 @@ function refreshTradeRows() {
   // select 값 명시적 설정 (브라우저가 selected 속성을 무시하는 경우 대비)
   journalTrades.forEach((t, i) => {
     const get = role => list.children[i].querySelector(`[data-role="${role}"]`);
-    get('acct').value = t.acct || '';
+    get('acct').value = t.acct || (t._noAcct && get('acct').querySelector('[value="__NONE__"]') ? '__NONE__' : '');
     get('type').value = t.type;
     if (get('stock')) get('stock').value = t.ticker || '';
   });
@@ -3939,7 +4173,7 @@ function renderTradeRow(t, idx) {
       <div>
         <div style="${cap}">계좌</div>
         <select data-role="acct" onchange="updateTradeAcct(${idx},this.value)" style="${box}">
-          ${option('', '선택')}${formAccts().map(a => option(a, a)).join('')}${option('__NEW__', '+ 새 계좌')}
+          ${option('', '선택')}${formAccts().map(a => option(a, a)).join('')}${pf.some(s => !s.acct) ? option('__NONE__', '계좌 미지정') : ''}${option('__NEW__', '+ 새 계좌')}
         </select>
       </div>
       <div>
@@ -3977,7 +4211,7 @@ function rowInfoHtml(t, i, pv) {
   const held = findHeld(t), p = held ? px[held.id] : null, pos = pv.pos[i];
   const out = [];
   let line = `보유 ${strong(fmtQty(held ? heldState(tradeKey(held)).qty : 0, t.market))}`;
-  if (pos) line += pos.anchor && pos.effectChanged ? ` (${shortDate(pos.anchor)}에 직접 맞춘 수량이라 그대로)` : ` → 저장하면 ${strong(fmtQty(pos.after.qty, t.market))}`;
+  if (pos) line += pos.anchor && pos.effectChanged && pos.after.qty === pos.before.qty ? ` (${shortDate(pos.anchor)}에 직접 맞춘 수량이라 그대로)` : ` → 저장하면 ${strong(fmtQty(pos.after.qty, t.market))}`;
   if (held) line += ` · 평단 ${fmtPx(held.avg, held.market)}`;
   if (p) line += ` · 현재가 ${fmtPx(held.market === 'US' ? p.priceLocal : p.priceKrw, held.market)}`;
   out.push(line);
@@ -3990,7 +4224,7 @@ function rowInfoHtml(t, i, pv) {
   if (done && done.type === 'sell' && done.realized) {
     out.push(`<span style="color:${done.realized >= 0 ? 'var(--up)' : 'var(--down)'};font-weight:600">실현손익: ${fmtSign(done.realized)}원</span>`);
   }
-  if (t.noEffect) out.push('이미 수량에 들어 있는 거래로 표시됨 (기록만)');
+  if (rowMarks(t).noEffect) out.push('이미 수량에 들어 있는 거래로 표시됨 (기록만)');
   for (const w of pv.warns.filter(w => w.i === i)) out.push(`<span style="color:var(--gold);font-weight:600">⚠️ ${esc(w.text)}</span>`);
   return out.map(l => `<div>${l}</div>`).join('');
 }
@@ -4008,9 +4242,10 @@ function previewForm() {
   return pv;
 }
 
+// 계좌가 하나뿐이면 고를 필요가 없다 (계좌를 정하지 않은 종목이 있으면 고르게 한다)
+const soleAcct = () => { const a = acctList(); return a.length === 1 && pf.every(s => s.acct) ? a[0] : ''; };
 function addTradeRow() {
-  const accts = acctList();
-  journalTrades.push({ acct: accts.length === 1 ? accts[0] : '', ticker: '', market: '', name: '', type: 'buy', qty: 0, price: 0, avgFx: 0 });
+  journalTrades.push({ acct: soleAcct(), ticker: '', market: '', name: '', type: 'buy', qty: 0, price: 0, avgFx: 0 });
   refreshTradeRows();
 }
 
@@ -4022,12 +4257,16 @@ function removeTradeRow(idx) {
 function updateTradeAcct(idx, val) {
   // 계좌만 바꾼다 — 고른 종목·단가·수량은 그대로 둔다
   if (val === '__NEW__') val = (prompt('새 계좌명을 입력해주세요') || '').trim() || journalTrades[idx].acct;
-  journalTrades[idx].acct = val;
+  setRowAcct(journalTrades[idx], val);
   refreshTradeRows();
+}
+// 계좌를 직접 골랐다는 표시(_acctSure)가 있으면 스크린샷에서 짐작한 계좌가 맞는지 다시 묻지 않는다
+function setRowAcct(t, val) {
+  Object.assign(t, { acct: val === '__NONE__' ? '' : val, _noAcct: val === '__NONE__', _acctSure: true });
 }
 function setAllAccts(val) {
   if (!val) return;
-  for (const t of journalTrades) t.acct = val;
+  for (const t of journalTrades) setRowAcct(t, val);
   refreshTradeRows();
 }
 
@@ -4072,9 +4311,9 @@ async function fetchUsdKrwOnDate(dateStr) {
   if (!dateStr) return null;
   if (formFxCache.has(dateStr)) return formFxCache.get(dateStr);
 
-  // 오늘이면 이미 갖고 있는 usdkrw 사용
+  // 오늘이면 이미 받아 둔 환율 사용 (아직 못 받았으면 usdkrw는 임시 값이므로 아래에서 조회)
   const todayStr = new Date().toISOString().slice(0, 10);
-  if (dateStr === todayStr && usdkrw > 0) {
+  if (dateStr === todayStr && fxLive && usdkrw > 0) {
     formFxCache.set(dateStr, usdkrw);
     return usdkrw;
   }
@@ -4129,8 +4368,8 @@ async function syncFormFxForDate(dateStr) {
 // 미국 거래 행에 거래일 환율을 채운다. 아직 못 가져왔으면 현재 환율을 임시로 보여주고, 저장할 때 거래일 환율로 확정한다
 function ensureTradeFx(t) {
   if (!t || t.market !== 'US' || t._fxDate === formDate()) return;
-  if (currentFormFx > 0 && currentFormFxDate === formDate()) { t.avgFx = currentFormFx; t._fxDate = currentFormFxDate; }
-  else if (!(t.avgFx > 0) && usdkrw > 0) t.avgFx = Math.round(usdkrw * 100) / 100;
+  if (currentFormFx > 0 && currentFormFxDate === formDate()) { t.avgFx = currentFormFx; t._fxDate = currentFormFxDate; delete t.fxGuess; }
+  else if (!(t.avgFx > 0) && usdkrw > 0) { t.avgFx = Math.round(usdkrw * 100) / 100; t.fxGuess = true; }
 }
 
 // j-date 입력 변경 핸들러 — 거래일이 바뀌면 환율과 저장 후 수량을 새 날짜 기준으로 다시 계산
@@ -4143,8 +4382,7 @@ function onFormDateChange(dateStr) {
 
 function addNewStockTrade() {
   // 빈 신규종목 행 추가 — 계좌/티커/단가/수량은 행 안에서 입력
-  const accts = acctList();
-  journalTrades.push({ acct: accts.length === 1 ? accts[0] : '', ticker: '', market: '', name: '', type: 'buy', qty: 0, price: 0, avgFx: 0, isNew: true });
+  journalTrades.push({ acct: soleAcct(), ticker: '', market: '', name: '', type: 'buy', qty: 0, price: 0, avgFx: 0, isNew: true });
   refreshTradeRows();
   // 새로 추가된 행의 ticker input에 포커스
   setTimeout(() => {
@@ -4154,11 +4392,11 @@ function addNewStockTrade() {
   }, 50);
 }
 
-// 한글 종목명 → 국내 종목코드 (네이버 검색 프록시)
+// 종목명 → 국내 종목코드 (네이버 검색 프록시). NAVER, KODEX 200처럼 한글이 없는 이름도 찾는다
 const krCodeCache = new Map();
 async function resolveKrCode(name) {
   const q = (name || '').trim();
-  if (!q || !/[가-힣]/.test(q)) return null;
+  if (!q) return null;
   if (krCodeCache.has(q)) return krCodeCache.get(q);
   try {
     const r = await within(fetch('/api/stock-search?q=' + encodeURIComponent(q)), 8000);
@@ -4170,10 +4408,10 @@ async function resolveKrCode(name) {
   } catch(e) { return null; }
 }
 
-// 한글명으로 잘못 들어간 수기(MANUAL) 종목을 KR 종목으로 자동 전환 (이름이 정확히 일치할 때만, 수량은 그대로)
+// 이름으로만 저장된 수기(MANUAL) 종목을 KR 종목으로 자동 전환 (이름이 정확히 일치할 때만, 수량은 그대로)
 // 같은 계좌에 그 코드의 종목이나 기록이 이미 있으면 합쳐야 하므로 건드리지 않고 '수량 점검'에서 확인받는다
 async function migrateManualKrStocks() {
-  const targets = pf.filter(s => s.market === 'MANUAL' && /[가-힣]/.test(s.name || '') && !(s.manualPrice > 0)).map(s => ({ id: s.id, name: s.name }));
+  const targets = pf.filter(s => s.market === 'MANUAL' && s.name && !(s.manualPrice > 0)).map(s => ({ id: s.id, name: s.name }));
   let changed = 0;
   for (const { id, name } of targets) {
     const hit = await resolveKrCode(name);
@@ -4201,9 +4439,10 @@ function isBaselineLocked(entryId) {
   return !!(journalBaseline && Array.isArray(journalBaseline.entryIds) && journalBaseline.entryIds.includes(entryId));
 }
 
-function setJournalBaseline() {
-  if (!confirm('현재의 보유 종목(평단·수량)과 금년 실현 수익금이 정확하다는 전제로,\n지금을 기준점으로 확정합니다.\n\n· 데이터 정리의 실현손익 재계산 = 확정값 + 기준점 이후 거래\n· 기존 거래기록은 보관용으로 잠김 (수정 불가, 삭제해도 잔고 영향 없음)\n\n계속할까요?')) return;
+async function setJournalBaseline() {
   pullFromStorage();
+  if (!await confirmFresh('현재의 보유 종목(평단·수량)과 금년 실현 수익금이 정확하다는 전제로,\n지금을 기준점으로 확정합니다.\n\n· 데이터 정리의 실현손익 재계산 = 확정값 + 기준점 이후 거래\n· 기존 거래기록은 보관용으로 잠김 (수정 불가, 삭제해도 잔고 영향 없음)\n\n계속할까요?')) return;
+  saveYearAccounts();   // 이 화면에 입력해 둔 금액도 함께 확정한다
   const realizedByAcct = {}, holdings = {};
   for (const ya of yearAccounts) realizedByAcct[ya.name] = Math.round(ya.realized || 0);
   for (const s of pf) holdings[tradeKey(s)] = heldState(tradeKey(s));
@@ -4218,11 +4457,23 @@ function setJournalBaseline() {
   alert('기준점 확정: ' + journalBaseline.date + '\n이전 기록 ' + journalBaseline.entryIds.length + '건은 보관용으로 잠겼습니다.');
 }
 
-function clearJournalBaseline() {
-  if (!confirm('기준점을 해제할까요?\n데이터 정리가 다시 전체 거래기록 기준으로 동작하고, 이전 기록의 수정 잠금도 풀립니다.')) return;
+async function clearJournalBaseline() {
   pullFromStorage();
-  journalBaseline = null;
+  const base = journalBaseline, had = new Set(runCheck().diff.map(it => it.key));
+  const setBase = b => { journalBaseline = b; checkCache = null; };
+  // 이전 기록을 지웠거나 처음부터 안 맞던 종목은 전체 기록을 더해도 지금 수량이 나오지 않는다 → 확정했던 수량이 이어지도록 남긴다
+  setBase(null);
+  // 확정한 뒤에 지운 계좌의 이전 기록도 0주로 이어지게 한다 (확정 전부터 없던 계좌명은 점검 화면에서 연결할 수 있게 둔다)
+  const heldAccts = new Set(Object.keys((base && base.holdings) || {}).map(k => k.slice(0, k.lastIndexOf('|'))));
+  const now = runCheck(), apart = [...now.diff.filter(it => !had.has(it.key)), ...now.lost.filter(l => heldAccts.has(l[0])).flatMap(l => l[1])];
+  const note = apart.length ? `\n\n이전 기록만으로는 지금 수량이 나오지 않는 종목이 있어, 지금 수량을 그대로 두고 '수량 맞춤' 기록을 남깁니다.\n${apart.map(it => `· ${stockLabel(it)} ${fmtQty(it.app.qty, it.market)}`).join('\n')}` : '';
+  setBase(base);
+  if (!await confirmFresh(`기준점을 해제할까요?\n데이터 정리가 다시 전체 거래기록 기준으로 동작하고, 이전 기록의 수정 잠금도 풀립니다.${note}`)) return;
+  saveYearAccounts();   // 다시 그리면서 입력해 둔 금액이 사라지지 않게
+  setBase(null);
   saveBaseline();
+  if (apart.length) recordAdjust(apart.map(it => adjustTrade(it, it.app)), `수량 맞춤: 기준점 해제 (${apart.length}개 종목)`);
+  render();
   renderYearAccounts();
 }
 
@@ -4231,15 +4482,16 @@ function clearJournalBaseline() {
 // ③ 금년 실현 수익금을 거래 기록과 비교 (전 → 후를 보여주고 확인받은 때만 변경)
 // ④ 수량이 맞지 않는 곳은 여기서 고치지 않고 '수량 점검'으로 안내
 async function repairDataConsistency() {
-  if (!confirm('데이터 정리를 실행할까요?\n\n· 이름으로만 저장된 거래 기록을 종목코드에 연결\n· 끊어진 일별손익 연결 정리\n· 보유 수량이 거래 기록과 맞는지 점검\n\n(금년 실현 수익금은 다음 단계에서 따로 확인합니다)')) return;
   pullFromStorage();
-  if (!keepUndo('데이터 정리')) return;
+  if (!await confirmFresh('데이터 정리를 실행할까요?\n\n· 이름으로만 저장된 거래 기록을 종목코드에 연결\n· 끊어진 일별손익 연결 정리\n· 보유 수량이 거래 기록과 맞는지 점검\n\n(금년 실현 수익금은 다음 단계에서 따로 확인합니다)')) return;
+  saveYearAccounts();   // 이 화면에 입력해 둔 금액이 다시 그리면서 사라지지 않게
+  if (!await keepUndo('데이터 정리')) return;
   const report = [];
 
-  // ① 거래기록의 수기(MANUAL) 한글 종목 → KR 코드. 보유 중인 같은 이름의 종목 우선, 없으면 네이버 검색(정확 일치만)
+  // ① 거래기록의 수기(MANUAL) 종목 → KR 코드. 보유 중인 같은 이름의 종목 우선, 없으면 네이버 검색(정확 일치만)
   const byName = new Map();
   for (const e of journalLog) for (const t of (e.trades || [])) {
-    if (t.market === 'MANUAL' && /[가-힣]/.test(t.ticker || '')) byName.set(tradeKey(t), { acct: t.acct || '', name: t.name || t.ticker });
+    if (t.market === 'MANUAL' && t.ticker) byName.set(tradeKey(t), { acct: t.acct || '', name: t.name || t.ticker });
   }
   let linked = 0;
   for (const [key, { acct, name }] of byName) {
@@ -4258,17 +4510,21 @@ async function repairDataConsistency() {
   const stale = cleanDailyLinks();
   if (stale) report.push(`끊어진 일별손익 연결 ${stale}건 정리`);
 
-  // ③ 금년 실현손익 — 기준점이 있으면 '확정값 + 기준점 이후 거래'로 계산
-  const diffs = yearAccounts.map(ya => ({ name: ya.name, cur: Math.round(ya.realized || 0), want: journalRealizedThisYear(ya.name) })).filter(x => x.cur !== x.want);
+  // ③ 금년 실현손익 — 기준점이 있으면 '확정값 + 기준점 이후 거래'로 계산.
+  // 옛 계좌명으로 남은 매도가 있으면 합계가 모자라게 나오므로, 어느 계좌인지 정한 뒤에만 비교한다
+  const linkedAll = await linkGoneAccts(journalLog.flatMap(e => e.trades || []), true);
+  if (!linkedAll) report.push('지금은 없는 계좌명으로 남은 기록이 있어 금년 실현 수익금은 비교하지 않았습니다');
+  const diffs = !linkedAll ? [] : yearAccounts.map(ya => ({ name: ya.name, cur: Math.round(ya.realized || 0), want: journalRealizedThisYear(ya.name) })).filter(x => x.cur !== x.want);
   if (diffs.length > 0) {
     const baseActive = journalBaseline && String(journalBaseline.date || '').startsWith(String(new Date().getFullYear()));
     const lines = diffs.map(x => `· ${x.name}: ${x.cur.toLocaleString()}원 → ${x.want.toLocaleString()}원`).join('\n');
-    if (confirm(`금년 실현 수익금을 ${baseActive ? `기준점(${journalBaseline.date}) 확정값 + 이후 거래기록 합계` : '거래기록 합계'}로 맞출까요?\n\n${lines}\n\n⚠️ 기록에 없는 매도(수기 입력분)가 있다면 [취소]하세요.`)) {
+    if (await confirmFresh(`금년 실현 수익금을 ${baseActive ? `기준점(${journalBaseline.date}) 확정값 + 이후 거래기록 합계` : '거래기록 합계'}로 맞출까요?\n\n${lines}\n\n⚠️ 기록에 없는 매도(수기 입력분)가 있다면 [취소]하세요.`)) {
       for (const x of diffs) yearAccounts.find(a => a.name === x.name).realized = x.want;
       saveYear();
       report.push(`금년 실현손익 재계산: ${diffs.length}개 계좌`);
     }
   }
+  sealUndo();
   render();
   renderYearAccounts();
   const { count } = runCheck();
@@ -4289,24 +4545,36 @@ function runCheck() {
     if (!chains.has(key)) chains.set(key, []);
     chains.get(key).push({ e, t });
     if (t.type === 'adjust' || t.okDup) continue;
-    const sig = [e.date, canonTicker(t.ticker), t.type, cleanQty(t.qty), Math.round((t.price || 0) * 10000)].join('|');
+    const sig = [e.date, stockKey(t), t.type, cleanQty(t.qty), Math.round((t.price || 0) * 10000)].join('|');
     twins.set(sig, [...(twins.get(sig) || []), { sig, e, t }]);
   }
   const baseHeld = (journalBaseline && journalBaseline.holdings) || {};
   const accts = new Set([...acctList(), ...pf.map(s => s.acct || '')]);
   const items = [...new Set([...pf.map(tradeKey), ...chains.keys(), ...Object.keys(baseHeld)])].map(key => {
-    const cut = key.lastIndexOf('|'), ticker = key.slice(cut + 1), held = holdingsOf(key), chain = chains.get(key) || [];
+    const cut = key.lastIndexOf('|'), ticker = key.slice(cut + 1).replace(/^US:/, ''), held = holdingsOf(key), chain = inOrder(chains.get(key) || []);
     const src = held[0] || (chain.length ? chain[chain.length - 1].t : { market: detectMarket(ticker) });
     return { key, acct: key.slice(0, cut), ticker, market: src.market, name: src.name || ticker, held, chain, app: heldState(key), rec: recordedOf(key, chain) };
   });
-  // A. 지금은 없는 계좌명으로 남은 기록
-  const lost = new Map();
-  for (const it of items) if (!accts.has(it.acct) && it.rec && it.rec.s.qty > 0) lost.set(it.acct, [...(lost.get(it.acct) || []), it]);
+  // 계좌를 정하지 않은 종목을 모두 판 경우도 지금 있는 계좌다 (기록에 수량이 남아 있으면 나중에 계좌를 붙인 종목의 옛 기록)
+  if (yearAccounts.some(a => !a.name) && !items.some(it => !it.acct && it.rec && it.rec.s.qty > 0)) accts.add('');
+  // A. 지금은 없는 계좌명으로 남은 기록. 남은 수량이 있으면 lost, 매도 실현손익만 있는 것까지 합쳐 gone
+  // (전량을 판 뒤 금액이 모두 0이라 목록에서 빠진 계좌는 여기에 들지 않는다)
+  const old = new Map();
+  for (const it of items) {
+    if (accts.has(it.acct) || !it.rec) continue;
+    const g = old.get(it.acct) || { acct: it.acct, its: [], pnl: 0, n: 0, ok: true };
+    if (it.rec.s.qty > 0) g.its.push(it);
+    for (const { t } of it.rec.live) { g.n++; g.pnl += t.realized || 0; g.ok = g.ok && !!t.okGone; }
+    old.set(it.acct, g);
+  }
+  const gone = [...old.values()].filter(g => g.its.length || Math.round(g.pnl));
+  const lost = new Map(gone.filter(g => g.its.length).map(g => [g.acct, g.its]));
   // B. 한 종목이 둘로 나뉨 — 같은 코드의 카드가 둘이거나, 이름으로 저장된 것과 코드로 저장된 것이 따로 있음
+  // (이름이 같아도 원화 종목과 달러 종목은 평단을 합칠 수 없으므로 뺀다)
   const splits = [], used = new Set();
   for (const it of items) {
-    const two = it.held.length > 1 ? it : it.market === 'MANUAL' && (it.held.length || (it.rec && it.rec.s.qty > 0)) &&
-      items.find(x => x.acct === it.acct && x.market !== 'MANUAL' && normName(x.name) === normName(it.name));
+    const two = it.held.length > 1 ? it : nameOnly(it) && (it.held.length || (it.rec && it.rec.s.qty > 0)) &&
+      items.find(x => x.acct === it.acct && !nameOnly(x) && sameMoney(x, it) && sameName(x, it));
     if (!two || lost.has(it.acct)) continue;
     splits.push({ from: it, to: two });
     used.add(it.key).add(two.key);
@@ -4321,7 +4589,7 @@ function runCheck() {
   const pending = new Set([...diff.map(it => it.key), ...used]);
   const over = rest.filter(it => !pending.has(it.key)).flatMap(it => it.rec.lacks.filter(k => !k.t.okShort).map(k => ({ it, t: k.t, had: k.known.had, e: it.chain.find(x => x.t === k.t).e })));
   const dups = [...twins.values()].filter(g => new Set(g.map(x => x.e.id)).size > 1 && !isBaselineLocked(g[g.length - 1].e.id) && !g.some(x => pending.has(tradeKey(x.t))));
-  checkCache = { lost: [...lost], splits, diff, avg, over, dups, count: lost.size + splits.length + diff.length };
+  checkCache = { gone, lost: [...lost], splits, diff, avg, over, dups, count: lost.size + splits.length + diff.length };
   return checkCache;
 }
 function openCheck() {
@@ -4349,7 +4617,7 @@ function renderCheckView(el) {
     html += head('지금은 없는 계좌명으로 남은 기록', '계좌명을 바꾸기 전에 저장한 기록이 옛 이름으로 남아 있으면, 그 기록은 지금 계좌와 이어지지 않습니다.');
     for (const [acct, its] of c.lost) {
       // 같은 종목을 가장 많이 가진 계좌를 먼저 보여준다
-      const score = a => its.filter(it => holdingsOf(posKey(a, it.ticker)).length).length;
+      const score = a => its.filter(it => holdingsOf(posKey(a, it.ticker, it.market)).length).length;
       const opts = acctList().sort((a, b) => score(b) - score(a)).map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
       html += item(acct, `<b>${esc(acct || '계좌 미지정')}</b> — ${its.map(it => `${esc(it.name)} ${fmtQty(it.rec.s.qty, it.market)}`).join(', ')}`,
         `<select>${opts}</select>${btn('이 계좌의 기록으로 연결', 'linkAcct(this)', true)}${btn('이제 없는 계좌 (모두 0주)', 'dropAcct(this)')}`);
@@ -4388,8 +4656,15 @@ function renderCheckView(el) {
       return item(it.key, `<b>${esc(stockLabel(it))}</b><br>앱 ${show(it.app)} · 기록 계산 ${show(it.rec.s)}`, btn('기록대로 다시 계산', 'fixAvg(this)'));
     }).join('') + (c.avg.length > 1 ? `<div class="check-btns">${btn(`${c.avg.length}개 모두 기록대로 다시 계산`, 'fixAvg()')}</div>` : ''));
   }
+  const past = c.gone.filter(g => !g.its.length && !g.ok);
+  if (past.length) {
+    html += fold('옛 계좌명으로 남은 기록', past.length, '남은 수량은 없어서 보유 수량에는 영향이 없습니다. 지금 쓰는 계좌의 옛 이름이면 연결해 주세요. 그래야 금년 실현 수익금을 기록과 비교할 때 빠지지 않습니다.', past.map(g => {
+      const opts = acctList().map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
+      return item(g.acct, `<b>${esc(g.acct || '계좌 미지정')}</b> — 거래 ${g.n}건, 매도 실현손익 ${fmtSign(g.pnl)}원`, `<select>${opts}</select>${btn('이 계좌의 기록으로 연결', 'linkAcct(this)', true)}${btn('이제 없는 계좌', "keepRecord(this,'gone')")}`);
+    }).join(''));
+  }
   html += '<div class="check-help" style="margin-top:20px">기록과 앱은 맞는데 증권사 잔고와 다르다면, 빠뜨렸거나 잘못 입력한 거래가 있는 것입니다. 종목 카드를 눌러 "종목 편집"에서 실제 수량으로 고치면 그 시점의 수량으로 확정됩니다.</div>';
-  if (undo) html += `<div class="check-btns">${btn(`↩ 되돌리기: ${undo.label} (${new Date(undo.at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })})`, 'undoLast()')}</div>`;
+  if (undo) html += `<div class="check-btns">${btn(`${undo.redo ? '↪ 되돌린 것 취소' : '↩ 되돌리기'}: ${undo.label} (${new Date(undo.at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })})`, 'undoLast()')}</div>`;
   html += '<button class="btn-secondary" onclick="closeJournalModal()" style="margin-top:16px">닫기</button>';
   el.innerHTML = html;
 }
@@ -4403,31 +4678,44 @@ function checkLines(it) {
   }
   return out;
 }
-// 보유와 기록 속 '직전 수량'을 기록 합계에 맞춘다. 실현손익은 바꾸지 않는다 (그때 쓴 원가를 cost로 남겨 둠)
-function followRecords(it) {
+// 보유와 기록 속 '직전 수량'을 기록 합계에 맞춘다. 실현손익은 바꾸지 않는다 (그때 쓴 원가를 cost로 남겨 둠).
+// short = 보유보다 많이 판 것으로 남아 있던 매도 — 이제 다 채워졌으면 매입 원가를 알게 됐으므로 실현손익도 다시 계산한다
+function followRecords(it, short = new Set()) {
+  const olds = chainFor(it.key, journalLog), basis = new Map();
   const plan = { log: journalLog.map(e => (e.trades || []).some(t => tradeKey(t) === it.key) ? JSON.parse(JSON.stringify(e)) : e), realized: {} };
-  const c = startAt(it.rec.opening);
-  for (const { e, t } of chainFor(it.key, plan.log)) {
+  const c = startAt(it.rec.opening), chain = chainFor(it.key, plan.log);
+  for (const { e, t } of chain) {
     if (isBaselineLocked(e.id)) continue;
     const cost = t.cost || (hasSnap(t) ? { avg: t.prevAvg, fx: t.prevAvgFx || 0 } : null);
     takeSnap(t, c.s);
     if (t.type === 'sell' && cost) setCost(t, cost);
-    stepTrade(c, t, e);
+    stepTrade(c, t, e, basis);
   }
+  let diff = 0;
+  chain.forEach(({ t }, i) => {
+    const now = basis.get(t);
+    if (!short.has(olds[i].t) || !now || now.qty < t.qty - QTY_EPS) return;
+    diff -= t.realized || 0;
+    t.realized = realizedOf(now, t);
+    diff += t.realized;
+    setCost(t, now);
+  });
+  if (diff) { plan.realized[it.acct] = diff; retitle(plan.log); }
   plan.positions = [{ ...it, after: c.s }];
   applyPlan(plan);
 }
 // 점검 화면의 버튼: 최신 데이터로 다시 찾은 항목에 대해, 확인받고 백업한 뒤에만 고친다
 const checkKey = btn => btn.closest('[data-key]').dataset.key;
-function checkFix(question, work, done) {
-  if (question && !confirm(question)) return;
-  if (!keepUndo('수량 점검')) return;
+async function checkFix(question, work, done) {
+  if (question && !await confirmFresh(question)) return;
+  if (!await keepUndo('수량 점검')) return;
   work();
+  sealUndo();
   journalNotice = done;
   render();
   renderJournalContent();
 }
-function fixQty(btn, how) {
+async function fixQty(btn, how) {
   pullFromStorage();
   const it = runCheck().diff.find(x => x.key === checkKey(btn));
   if (!it) { renderJournalContent(); return; }
@@ -4441,7 +4729,7 @@ function fixQty(btn, how) {
   } else if (it.held.length) {
     openEditModal(it.held[0].id);
   } else {
-    const qty = cleanQty(commaVal(prompt(`${name}의 실제 보유 수량을 입력해 주세요`, String(it.rec.s.qty)) || ''));
+    const qty = cleanQty(commaVal(await promptFresh(`${name}의 실제 보유 수량을 입력해 주세요`, String(it.rec.s.qty)) || ''));
     if (!(qty > 0)) return;
     checkFix('', () => recordAdjust([adjustTrade(it, { ...it.rec.s, qty })], `수량 맞춤: ${name} ${fmtQty(qty, it.market)}`),
       [`${name} ${app} → ${fmtQty(qty, it.market)}로 맞췄습니다`, `평단은 ${fmtPx(it.rec.s.avg, it.market)}로 넣었습니다. 다르면 종목 카드의 '종목 편집'에서 고쳐 주세요`]);
@@ -4470,23 +4758,25 @@ function linkAcct(btn) {
   const from = checkKey(btn), to = btn.parentElement.querySelector('select').value;
   if (!to) return;
   checkFix(`'${from || '계좌 미지정'}'(으)로 남은 거래 기록을 '${to}' 계좌의 기록으로 연결할까요?\n보유 수량과 실현손익은 바꾸지 않습니다.`,
-    () => renameAcctInRecords(from, to), [`'${from || '계좌 미지정'}'의 기록을 '${to}' 계좌에 연결했습니다`]);
+    () => linkRecords(from, to), [`'${from || '계좌 미지정'}'의 기록을 '${to}' 계좌에 연결했습니다`]);
 }
 function dropAcct(btn) {
   pullFromStorage();
   const acct = checkKey(btn), hit = runCheck().lost.find(([a]) => a === acct);
   if (!hit) { renderJournalContent(); return; }
   checkFix(`'${acct || '계좌 미지정'}' 계좌에 남은 것으로 계산되는 종목을 모두 0주로 정리할까요?\n지금 보유 목록과 거래 기록은 그대로 둡니다.`,
-    () => recordAdjust(hit[1].map(it => adjustTrade(it, ZERO_POS)), `수량 맞춤: ${acct || '계좌 미지정'} 정리`), [`'${acct || '계좌 미지정'}' 계좌를 정리했습니다`]);
+    () => { recordAdjust(hit[1].map(it => adjustTrade(it, ZERO_POS)), `수량 맞춤: ${acct || '계좌 미지정'} 정리`); markGone(acct); }, [`'${acct || '계좌 미지정'}' 계좌를 정리했습니다`]);
 }
 function mergeSplit(btn) {
   pullFromStorage();
   const hit = runCheck().splits.find(x => x.from.key === checkKey(btn));
   if (!hit) { renderJournalContent(); return; }
-  const { from, to } = hit, total = mergeStates(to.app, from === to ? ZERO_POS : from.app), name = stockLabel(to);
-  checkFix(`${name}(${to.ticker})\n둘로 나뉜 수량을 ${fmtQty(total.qty, to.market)} 하나로 합칠까요? 거래 기록도 함께 이어 붙입니다.`, () => {
+  const { from, to } = hit, name = stockLabel(to), filled = from !== to && from.held.length ? joinOf(from.key, to.key).filled : 0;
+  const total = { qty: mergeStates(to.app, from === to ? ZERO_POS : from.app).qty - filled };
+  const note = filled ? `\n(보유보다 많이 판 것으로 남아 있던 매도 ${fmtQty(filled, to.market)}를 채운 수량입니다)` : '';
+  checkFix(`${name}(${to.ticker})\n둘로 나뉜 수량을 ${fmtQty(total.qty, to.market)} 하나로 합칠까요? 거래 기록도 함께 이어 붙입니다.${note}`, () => {
     const p = { acct: to.acct, ticker: to.ticker, market: to.market, name: to.name };
-    if (from.held.length) moveHolding(from.held[0], p);
+    if (from.held.length) moveHolding(from.held[0], p, true);
     else moveTrades(from.key, p);
   }, [`${name} ${fmtQty(total.qty, to.market)}로 합쳤습니다`]);
 }
@@ -4504,7 +4794,8 @@ function dropDup(btn) {
 function keepRecord(btn, kind) {
   pullFromStorage();
   const c = runCheck(), key = checkKey(btn);
-  if (kind === 'over') for (const x of c.over) { if (x.e.id + '|' + x.it.key === key) x.t.okShort = true; }
+  if (kind === 'gone') markGone(key);
+  else if (kind === 'over') for (const x of c.over) { if (x.e.id + '|' + x.it.key === key) x.t.okShort = true; }
   else for (const x of c.dups.find(g => g[0].sig === key) || []) x.t.okDup = true;
   saveJournal();
   renderJournalContent();
@@ -4521,6 +4812,7 @@ async function importTradesFromImage(input) {
     if (el && token === formToken) { el.textContent = msg; el.style.color = color || 'var(--text3)'; }
   };
   setStatus('이미지 분석 중… (수 초 소요)', 'var(--accent)');
+  shotBusy++;
   try {
     const dataUrl = await new Promise((resolve, reject) => {
       const fr = new FileReader();
@@ -4530,12 +4822,13 @@ async function importTradesFromImage(input) {
     });
     const base64 = String(dataUrl).replace(/^data:[^;]+;base64,/, '');
     const mediaType = (String(dataUrl).match(/^data:([^;]+);/) || [])[1] || file.type || 'image/png';
-    const r = await fetch('/api/parse-trades', {
+    const got = await within(fetch('/api/parse-trades', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ image: base64, mediaType })
-    });
-    const d = await r.json();
+    }).then(async r => ({ r, d: await r.json() })), 90000);
+    if (!got) throw new Error('분석 서버가 응답하지 않습니다. 잠시 뒤 다시 불러오거나 직접 입력해 주세요');
+    const { r, d } = got;
     const img = window.createImageBitmap ? await createImageBitmap(file).catch(() => null) : null, tall = img && img.height > img.width * 3;
     if (token !== formToken) return;   // 분석하는 사이 입력 화면을 닫음
     if (!r.ok || !d || !Array.isArray(d.trades) || d.trades.length === 0) {
@@ -4551,10 +4844,11 @@ async function importTradesFromImage(input) {
       document.getElementById('j-date').value = d.date;
       onFormDateChange(d.date);
     }
-    const type = String(d.account_type || '').toUpperCase() === 'US' ? 'US' : 'KR';
-    const acct = acctForBroker(d.broker, type);
+    const type = /^(KR|US)$/.test(d.account_type) ? d.account_type : '';   // ''는 국내·해외를 알 수 없음
+    const acct = acctForBroker(d.broker, type), no = ++shotNo;
     for (const x of d.trades) {
       const t = tradeFromShot(x, type, acct);
+      t._shotNo = no;
       t._broker = brokerKey(d.broker, type);
       ensureTradeFx(t);
       journalTrades.push(t);
@@ -4564,40 +4858,55 @@ async function importTradesFromImage(input) {
     setStatus(`✓ ${d.trades.length}건 불러옴${d.broker ? ' · ' + d.broker : ''} — ${journalTrades.some(t => t._shot && !t.acct) ? '계좌를 고르고 ' : ''}수량·단가를 스크린샷과 맞춰 본 뒤 저장하세요${tall ? '. 세로로 길게 이어 붙인 캡처는 글자가 작게 읽혀 숫자가 틀리기 쉬우니 특히 확인해 주세요' : ''}`, 'var(--up)');
   } catch (e) {
     setStatus('오류: ' + e.message, 'var(--down)');
+  } finally {
+    if (token === formToken) shotBusy--;
   }
 }
-// 스크린샷에서 읽은 거래 한 건 → 입력 행. 보유 종목은 이름(없으면 코드)으로 찾고, 같은 종목이 여러 계좌에 있으면 acct의 것을 쓴다
+// 스크린샷에서 읽은 거래 한 건 → 입력 행. 보유 종목은 이름(없으면 코드)으로 찾고, 같은 종목이 여러 계좌에 있으면 acct의 것을 쓴다.
+// 이름이 같아도 국내 스크린샷은 원화 종목, 미국 스크린샷은 달러 종목하고만 맞춘다
 function tradeFromShot(x, type, acct) {
-  const name = String(x.name || '').trim(), code = canonTicker(x.ticker);
+  const name = String(x.name || '').trim(), code = canonTicker(x.ticker, type);
   const t = { acct, ticker: '', market: '', name, type: x.action === 'sell' ? 'sell' : 'buy', qty: cleanQty(Number(x.qty)), price: Number(x.price) || 0, avgFx: 0, _shot: true, _shotName: name, _amount: Number(x.amount) || 0 };
-  let same = pf.filter(s => name && normName(s.name) === normName(name));
-  if (!same.length && code) same = pf.filter(s => canonTicker(s.ticker) === code && (type === 'US') === (s.market === 'US'));
+  const mine = pf.filter(s => !type || (type === 'US') === (s.market === 'US'));
+  let same = mine.filter(s => name && normName(s.name) === normName(name));
+  if (!same.length && code) same = mine.filter(s => canonTicker(s.ticker, s.market) === code);
   const held = same.find(s => (s.acct || '') === acct) || same[0];
   if (held) {
     Object.assign(t, { ticker: held.ticker, market: held.market, name: held.name });
-    if (!acct && new Set(same.map(s => s.acct || '')).size === 1) t.acct = held.acct || '';
+    const accts = new Set(same.map(s => s.acct || ''));
+    if (!acct) { t.acct = accts.size === 1 ? held.acct || '' : ''; t._askAcct = accts.size > 1; }
     return t;
   }
   t.isNew = true;
+  t._us = type === 'US' || (!type && usLike(code));
+  t._kr = type === 'KR' || (!t._us && (/[가-힣]/.test(name) || /^\d{1,6}$/.test(code)));
   // 국내 종목은 이름으로 코드를 찾는다 (읽어낸 코드는 추측일 수 있음). 미국 종목은 티커가 있어야 한다
-  t.ticker = type === 'US' ? (code || (/^[A-Z][A-Z.\-]{0,6}$/.test(name) ? name : '')) : (/[가-힣]/.test(name) ? name.toUpperCase() : code || name.toUpperCase());
-  t.market = t.ticker ? (type === 'US' ? 'US' : detectMarket(t.ticker)) : '';
-  if (type !== 'US') t._code = /^\d{6}$/.test(code) ? code : '';
+  if (t._kr) { t.ticker = (name || code).toUpperCase(); t._code = /^\d{6}$/.test(code) ? code : ''; }
+  else t.ticker = code || (t._us && !usLike(name) ? '' : name.toUpperCase());
+  t.market = t.ticker ? marketFor(t, t.ticker) : '';
   return t;
 }
-// 증권사 이름 → 내 계좌. 계좌가 하나뿐이면 그 계좌, 전에 저장한 적이 있으면 그 계좌, 아니면 이름이 비슷한 계좌. 확실하지 않으면 비워 둔다
+// 미국 티커처럼 생긴 글자인지. 국내 종목 이름에도 이런 것이 있어(NAVER, GS) 이것만으로 미국 종목이라고 보지는 않는다
+const usLike = s => /^[A-Z]{1,5}([.\-][A-Z]{1,3})?$/.test(s);
+// 입력한 글자의 시장. 국내 스크린샷의 'KODEX 200'은 미국 종목이 아니고, 미국 스크린샷의 'GLD'는 금현물이 아니다
+function marketFor(t, tick) {
+  const m = detectMarket(tick);
+  return t._kr && m === 'US' ? 'MANUAL' : t._us && (m === 'GOLD' || m === 'SILVER') ? 'US' : m;
+}
+// 증권사 이름 → 내 계좌. 계좌가 하나뿐이면(미지정 종목도 없을 때) 그 계좌, 전에 저장한 적이 있으면 그 계좌, 아니면 이름이 비슷한 계좌. 확실하지 않으면 비워 둔다
 const brokerKey = (broker, type) => normName(broker) ? normName(broker) + '|' + type : '';
 function brokerAccts() {
   try { return JSON.parse(localStorage.getItem('pf_broker_acct') || '{}') || {}; } catch(e) { return {}; }
 }
 function acctForBroker(broker, type) {
   const names = acctList(), saved = brokerAccts()[brokerKey(broker, type)];
-  if (names.length === 1) return names[0];
+  if (soleAcct()) return names[0];
   if (saved && names.includes(saved)) return saved;
   const word = normName(broker).replace(/(금융)?(투자)?증권|금융투자|투자|금융/g, '');
   if (!word) return '';
   const near = names.filter(n => normName(n).includes(word));
   if (near.length < 2) return near[0] || '';
+  if (!type) return '';
   // 같은 증권사 계좌가 여럿이면 국내/해외로 가른다
   const mine = type === 'US' ? /해외|미국|미장|us/i : /국내|한국|국장|kr/i;
   const named = near.filter(n => mine.test(n));
@@ -4620,7 +4929,8 @@ function rememberBrokerAcct(rows) {
 function updateNewTradeTicker(idx, val) {
   const t = journalTrades[idx];
   const tick = (val || '').trim().toUpperCase();
-  Object.assign(t, { ticker: tick, market: tick ? detectMarket(tick) : '', name: '', _known: '', _typed: '', _code: '', _lookup: null });
+  Object.assign(t, { ticker: tick, name: '', _known: '', _typed: '', _code: '', _kr: false, _alt: null, _lookup: null });
+  t.market = tick ? marketFor(t, tick) : '';
   // 자동 결정되는 이름은 즉시 채워두기
   if (t.market === 'GOLD') t.name = '금현물(XAU)';
   else if (t.market === 'SILVER') t.name = '은현물(XAG)';
@@ -4645,19 +4955,20 @@ function startLookup(t) {
 }
 async function lookupTrade(t) {
   if (!t.ticker) return;
-  t.ticker = canonTicker(t.ticker);
-  t.market = t._shot && t.market === 'US' ? 'US' : detectMarket(t.ticker);
+  t.market = marketFor(t, t.ticker);
+  t.ticker = canonTicker(t.ticker, t.market);
   const asked = t.ticker;
   const found = more => { if (t.ticker === asked) Object.assign(t, more, { _known: more.ticker || asked }); };   // 그 사이 다시 입력했으면 버린다
   if (t.market === 'GOLD' || t.market === 'SILVER') return found({});
   // 이미 보유한 종목이면 조회 없이 그대로 쓴다
-  const mine = pf.find(s => s.market !== 'MANUAL' && (t.market === 'MANUAL' ? normName(s.name) === normName(asked) : s.market === t.market && canonTicker(s.ticker) === asked));
-  if (mine) return found({ ticker: canonTicker(mine.ticker), market: mine.market, name: mine.name });
-  // 한글 종목명 입력 → 종목코드 자동 변환. 이름이 정확히 같지 않으면 저장할 때 확인받는다 (_typed)
+  const mine = pf.find(s => s.market === t.market && s.market !== 'MANUAL' && canonTicker(s.ticker, s.market) === asked)
+    || pf.find(s => s.market !== 'MANUAL' && normName(s.name) === normName(asked) && !(t._kr && s.market === 'US') && !(t._us && s.market !== 'US'));
+  if (mine) return found({ ticker: canonTicker(mine.ticker, mine.market), market: mine.market, name: mine.name });
+  // 종목명 입력 → 종목코드 자동 변환. 이름이 정확히 같지 않으면 저장할 때 확인받는다 (_typed)
   if (t.market === 'MANUAL') {
     const hit = await resolveKrCode(asked);
     if (hit) return found({ ticker: hit.code, market: 'KR', name: hit.name, _typed: hit.exact ? '' : asked });
-    if (t._code) return found({ ticker: t._code, market: 'KR', name: asked, _typed: asked });
+    if (t._code) return found({ ticker: t._code, market: 'KR', name: t._shotName || asked, _typed: asked });
     return;
   }
   // KR/US만 외부 조회
@@ -4672,14 +4983,21 @@ async function lookupTrade(t) {
       } catch(e) {}
     }
   } else {
-    if (appKey && appSecret) name = await kisLookupName('US', asked, await getToken());
-    if (!name) {
-      try {
-        const r = await fetch('/api/stock-name?symbol=' + encodeURIComponent(asked));
-        const d = await r.json();
-        if (d.name) name = d.name;
-      } catch(e) {}
+    // 한글이 없는 국내 종목 이름(NAVER, KODEX 200)일 수도 있어 국내 종목명으로도 함께 찾아본다
+    const kr = t._us ? null : resolveKrCode(asked);
+    if (!/\s/.test(asked)) {
+      if (appKey && appSecret) name = await kisLookupName('US', asked, await getToken());
+      if (!name) {
+        try {
+          const r = await fetch('/api/stock-name?symbol=' + encodeURIComponent(asked));
+          const d = await r.json();
+          if (d.name) name = d.name;
+        } catch(e) {}
+      }
     }
+    const hit = await kr;
+    if (name) return found({ name: name.trim(), _alt: hit && hit.exact ? hit : null });
+    if (hit && (hit.exact || !usLike(asked))) return found({ ticker: hit.code, market: 'KR', name: hit.name, _typed: hit.exact ? '' : asked });
   }
   if (name) found({ name: name.trim() });
 }
@@ -4698,11 +5016,20 @@ function generateJournalTitle(trades) {
   return parts.join(', ');
 }
 
+// '기록만' 같은 표시는 그 날짜·계좌·종목에 대한 답이다. 셋 중 하나라도 바꾼 행에는 쓰지 않고, 되돌리면 다시 쓴다
+const rowSpot = t => formDate() + '|' + tradeKey(t);
+const rowMarks = t => [t._ans, t._orig].find(m => m && m.at === rowSpot(t)) || {};
+const MARKS = ['noEffect', 'noPnl', 'inAdj', 'after', 'seq'];
+const pickMarks = m => Object.fromEntries(MARKS.filter(k => m[k] !== undefined).map(k => [k, m[k]]));
 // 입력 행 → 저장할 거래. _i는 화면의 몇 번째 행인지 (저장 직전에 지운다)
 function formEntry(rows) {
-  const trades = rows.map(t => {
-    const o = { ticker: canonTicker(t.ticker), market: t.market, name: t.name || t.ticker, acct: t.acct || '', type: t.type, qty: t.qty, price: t.price, avgFx: t.market === 'US' ? (t.avgFx || 0) : 0, realized: 0, _i: journalTrades.indexOf(t) };
-    for (const k of ['noEffect', 'noPnl', 'after']) if (t[k] !== undefined) o[k] = t[k];
+  const seq = newEntryId();
+  const trades = rows.map((t, i) => {
+    // 저장된 기록에 새로 더한 거래(계좌나 종목을 바꾼 것 포함)는 새 기록과 똑같이 지금 넣은 것으로 계산한다
+    const fresh = journalEditing && !(t._orig && t._orig.at.endsWith('|' + tradeKey(t)));
+    const o = { ticker: canonTicker(t.ticker, t.market), market: t.market, name: t.name || t.ticker, acct: t.acct || '', type: t.type, qty: t.qty, price: t.price, avgFx: t.market === 'US' ? (t.avgFx || 0) : 0, realized: 0, ...(fresh && { seq }), ...(journalEditing && { tid: t._orig ? t._orig.tid : seq + '#' + i }), ...pickMarks(rowMarks(t)), _i: journalTrades.indexOf(t) };
+    if (t.market === 'US' && t.fxGuess) o.fxGuess = true;
+    if (t._goneAcct !== undefined && t._goneAcct === o.acct) o.okGone = true;   // '이제 없는 계좌'라고 답한 기록
     return o;
   });
   return { id: journalEditing ? journalEditing.id : newEntryId(), date: formDate(), trades };
@@ -4723,29 +5050,42 @@ function planEntry(entry) {
 // 저장하기 전에 확인이 필요한 점 [{ i: 행 번호, kind, text }] — 입력 화면과 저장 직전 물음창이 함께 쓴다
 function entryWarnings(plan) {
   const out = [], { date } = plan.entry;
-  const sig = (t, d) => [d, canonTicker(t.ticker), t.type, cleanQty(t.qty), Math.round(t.price * 10000)].join('|');
+  const sig = (t, d) => [d, stockKey(t), t.type, cleanQty(t.qty), Math.round(t.price * 10000)].join('|');
   const saved = new Map();   // 이미 저장된 같은 거래
   for (const e of journalLog) {
     if (e.id === plan.entry.id || e.date !== date) continue;
     for (const t of (e.trades || [])) if (t.type !== 'adjust') saved.set(sig(t, date), [...(saved.get(sig(t, date)) || []), t]);
   }
+  // 따로 불러온 스크린샷에 겹쳐 찍힌 같은 체결 (한 화면 안의 똑같은 체결은 나눠 체결된 것일 수 있어 그대로 둔다)
+  const again = new Set(), seen = new Map();
+  for (const t of [...plan.entry.trades].sort((a, b) => a._i - b._i)) {
+    const k = sig(t, t.acct), no = (journalTrades[t._i] || {})._shotNo || 0;
+    if (!seen.has(k)) seen.set(k, new Map());
+    const by = seen.get(k), n = (by.get(no) || 0) + 1;
+    by.set(no, n);
+    if ([...by].some(([other, m]) => other !== no && m >= n)) again.add(t);
+  }
   for (const t of plan.entry.trades) {
     const row = journalTrades[t._i] || {}, warn = (kind, text) => out.push({ i: t._i, kind, text });
-    const over = plan.oversold.find(o => o.t === t);
-    if (over) {
-      const elsewhere = pf.filter(s => (s.acct || '') !== t.acct && canonTicker(s.ticker) === t.ticker).map(s => `${s.acct || '미지정'} 계좌에 ${fmtQty(s.qty, s.market)}`);
-      const where = elsewhere.length ? ` (${elsewhere.join(', ')} 있음)` : '';
-      warn('over', over.have > 0 ? `매도 ${fmtQty(t.qty, t.market)}가 보유 ${fmtQty(over.have, t.market)}보다 많습니다${where}` : `${t.acct ? `'${t.acct}' 계좌에 ` : ''}보유하지 않은 종목의 매도입니다${where}`);
-    }
+    const over = plan.oversold.find(o => o.t === t), held = findHeld(t);
+    const elsewhere = pf.filter(s => (s.acct || '') !== t.acct && stockKey(s) === stockKey(t)).map(s => `${s.acct || '미지정'} 계좌에 ${fmtQty(s.qty, s.market)}`);
+    const where = elsewhere.length ? ` (${elsewhere.join(', ')} 있음)` : '';
+    if (over) warn('over', over.have > 0 ? `매도 ${fmtQty(t.qty, t.market)}가 보유 ${fmtQty(over.have, t.market)}보다 많습니다${where}` : `${t.acct ? `'${t.acct}' 계좌에 ` : ''}보유하지 않은 종목의 매도입니다${where}`);
+    else if (!held && where && row._shot && !row._acctSure) warn('acct', `'${t.acct || '미지정'}' 계좌에는 없던 종목입니다${where}. 어느 계좌에서 산 것인지 확인해 주세요`);
+    const other = !held && pf.find(s => (s.acct || '') === t.acct && !sameMoney(s, t) && sameName(s, t));
+    if (other) warn('money', `이름이 같은 ${other.market === 'US' ? '달러' : '원화'} 종목 ${fmtQty(other.qty, other.market)}가 따로 있습니다. 이 거래는 그 종목에 더해지지 않습니다`);
     const twin = (saved.get(sig(t, date)) || []).shift();
     if (twin) warn('dup', `같은 날 같은 거래가 이미 저장돼 있습니다${twin.acct ? ` (${twin.acct})` : ''}`);
+    else if (again.has(t)) warn('dup', '앞에서 넣은 것과 똑같은 거래입니다. 스크린샷이 겹쳐 찍힌 것인지 확인해 주세요');
     if (row._shot) {
-      const h = findHeld(t) || pf.find(s => canonTicker(s.ticker) === t.ticker), p = h && px[h.id];
+      const h = held || pf.find(s => stockKey(s) === stockKey(t)), p = h && px[h.id];
       const cur = p ? (h.market === 'US' ? p.priceLocal : p.priceKrw) : 0;
       if (cur > 0 && Math.abs(t.price - cur) / cur > 0.15) warn('price', `단가 ${fmtPx(t.price, t.market)}가 현재가 ${fmtPx(cur, t.market)}와 ${Math.round(Math.abs(t.price - cur) / cur * 100)}% 차이 납니다. 숫자를 확인해 주세요`);
       if (row._amount > 0 && Math.abs(t.price * t.qty - row._amount) > Math.max(row._amount * 0.01, 1)) warn('amount', `단가 × 수량(${fmtPx(t.price * t.qty, t.market)})이 스크린샷의 체결금액(${fmtPx(row._amount, t.market)})과 다릅니다`);
     }
+    if (t.market === 'US' && t.price >= 1000 && !((px[(held || {}).id] || {}).priceLocal > 0)) warn('price', `단가가 ${fmtPx(t.price, 'US')}입니다. 원화로 표시된 금액이 아닌지 확인해 주세요`);
     if (row._typed) warn('name', `'${row._typed}' → '${t.name}'(${t.ticker})로 찾았습니다. 맞는 종목인지 확인해 주세요`);
+    if (row._alt) warn('name', `미국 종목(${t.name})으로 저장됩니다. 국내 종목(${row._alt.name})이면 종목코드(${row._alt.code})를 입력해 주세요`);
   }
   for (const x of plan.laterShort) out.push({ i: -1, kind: 'later', text: `이렇게 바꾸면 ${shortDate(x.date)}에 판 ${stockLabel(x.t)} ${fmtQty(x.t.qty, x.t.market)}가 그때 보유(${fmtQty(x.have, x.t.market)})보다 많아집니다` });
   if (date > localDay() && date > todayKey()) out.push({ i: -1, kind: 'date', text: `거래 날짜(${date})가 오늘보다 뒤입니다` });
@@ -4756,8 +5096,16 @@ function includedBy(t, date, entryId) {
   const key = tradeKey(t), cur = heldState(key);
   if (journalBaseline && date <= journalBaseline.date) return { flag: 'base', why: `${shortDate(journalBaseline.date)}에 기준점을 확정했습니다.` };
   const adj = chainFor(key, journalLog).filter(x => x.t.type === 'adjust').pop();
-  if (adj && cmpId(adj.e.id, entryId) < 0 && (date <= adj.e.date || date <= localDay(new Date(Number(adj.e.id))))) {
-    return { flag: 'adjust', why: `${stockLabel(t)}는 ${shortDate(adj.e.date)}에 수량을 ${fmtQty(adj.t.qty, t.market)}로 직접 맞췄습니다.` };
+  // late = 날짜를 고치는 기록보다 나중에 맞춘 수량. 새 거래면 그 수량에 더하거나 빼도록 순서를 뒤로 보낸다 (sure = 맞춘 뒤의 거래가 분명함)
+  const late = !!adj && cmpId(adj.e.id, entryId) > 0;
+  if (adj && (date <= adj.e.date || date <= localDay(new Date(Number(adj.e.id))))) {
+    return { flag: 'adjust', id: adj.e.id, late, why: `${stockLabel(t)}는 ${shortDate(adj.e.date)}에 수량을 ${fmtQty(adj.t.qty, t.market)}로 직접 맞췄습니다.` };
+  }
+  if (late) return { late, sure: true };
+  // '종목 추가'로 직접 넣은 수량에는 그날까지 사고판 것이 이미 들어 있을 수 있다
+  const typed = typedUntil(key);
+  if (typed && date <= typed.date) {
+    return { flag: 'open', why: typed.known ? `${stockLabel(t)}는 ${shortDate(typed.date)}에 '종목 추가'로 수량을 직접 넣었습니다.` : `${stockLabel(t)}는 첫 거래 기록 전에 ${fmtQty(typed.qty, t.market)}를 직접 넣어 두었습니다.` };
   }
   if (t.type === 'buy' && cur.qty > 0 && !hasRecords(key) && Math.abs(cur.qty - t.qty) < QTY_EPS && nearNum(cur.avg, t.price)) {
     return { flag: 'open', why: `${stockLabel(t)}는 '종목 추가'로 이미 같은 수량·단가가 들어 있습니다.` };
@@ -4765,26 +5113,37 @@ function includedBy(t, date, entryId) {
   return null;
 }
 
+// 수정 중인 기록이 그 사이 다른 창에서 잠기거나(locked) 지워지거나(gone) 바뀌었는지(changed)
+function editConflict() {
+  pullFromStorage();
+  if (!journalEditing) return '';
+  if (isBaselineLocked(journalEditing.id)) return 'locked';
+  const now = journalLog.find(e => e.id === journalEditing.id);
+  const typed = e => JSON.stringify([e.date, e.desc || '', (e.trades || []).map(t => [t.acct || '', normName(t.name || t.ticker), t.type, t.qty, t.price, t.noEffect || ''])]);
+  return !now ? 'gone' : typed(now) !== typed(journalEditing.originalEntry) ? 'changed' : '';
+}
+
 async function saveJournalEntry() {
   if (savingEntry) return;
-  const btn = document.getElementById('j-save'), label = btn.textContent;
+  if (shotBusy) { alert('스크린샷을 읽고 있습니다. 다 읽은 뒤에 저장해 주세요.'); return; }
+  const form = document.getElementById('j-form'), btn = document.getElementById('j-save'), label = btn.textContent;
   savingEntry = true;
   btn.textContent = '저장 중…';
-  btn.disabled = true;
+  form.disabled = true;   // 확인을 마친 거래와 저장되는 거래가 달라지지 않도록
   try { await doSaveEntry(); }
   finally {
     savingEntry = false;
-    if (btn.isConnected) { btn.textContent = label; btn.disabled = false; }
+    if (form.isConnected) { btn.textContent = label; form.disabled = false; }
   }
 }
 async function doSaveEntry() {
   // ① 빠진 칸이 있으면 저장하지 않고 어느 줄의 무엇인지 알려준다 (완전히 빈 줄은 무시)
   let rows = journalTrades.filter(t => t.ticker || t._shotName || t.qty > 0);
   if (rows.length === 0) { alert('입력한 거래가 없습니다.'); return; }
-  const needAcct = pf.length ? pf.every(s => s.acct) : acctList().length > 0;
   const missing = [];
   for (const t of rows) {
-    const no = [!t.acct && needAcct && '계좌', !t.ticker && '종목', !(t.price > 0) && '단가', !(t.qty > 0) && '수량'].filter(Boolean);
+    const noAcct = !t.acct && !t._noAcct && acctList().length > 0 && (t._askAcct || !findHeld(t) || acctList().some(acct => findHeld({ ...t, acct })));
+    const no = [noAcct && '계좌', !t.ticker && '종목', !(t.price > 0) && '단가', !(t.qty > 0) && '수량'].filter(Boolean);
     if (no.length) missing.push(`· ${journalTrades.indexOf(t) + 1}번째 거래${t.name || t._shotName ? ` ${t.name || t._shotName}` : ''}: ${no.join(', ')}`);
   }
   if (missing.length) { alert(`아직 저장하지 않았습니다. 빠진 칸을 채워 주세요.\n\n${missing.join('\n')}`); return; }
@@ -4792,46 +5151,80 @@ async function doSaveEntry() {
   // ② 종목 확인 — 조회가 끝나기를 기다린 뒤 보유 종목과 맞춘다
   await Promise.all(rows.filter(t => t.isNew).map(t => t._lookup || (t._known !== t.ticker && startLookup(t))));
   pullFromStorage();
-  for (const t of rows) {
-    const held = findHeld(t);
-    if (held) Object.assign(t, { ticker: held.ticker, market: held.market, name: held.name });
-  }
-  const notes = rows.filter(t => t.market === 'MANUAL' && !findHeld(t)).map(t => `'${t.name}'의 종목코드를 찾지 못했습니다. 이대로 저장하면 시세가 자동으로 갱신되지 않습니다`);
+  const alignRows = () => {
+    for (const t of rows) {
+      const held = findHeld(t);
+      if (held) Object.assign(t, { ticker: held.ticker, market: held.market, name: held.name });
+    }
+  };
+  alignRows();
+  const notes = rows.filter(t => !findHeld(t)).flatMap(t => t.market === 'MANUAL' ? [`'${t.name}'의 종목코드를 찾지 못했습니다. 이대로 저장하면 시세가 자동으로 갱신되지 않습니다`]
+    : t.market === 'US' && t.isNew && t._known !== t.ticker ? [`'${t.ticker}'를 미국 종목에서 찾지 못했습니다. 이대로 저장하면 달러로 거래한 미국 주식이 됩니다`]
+    : t.market === 'KR' && t.isNew && t._known !== t.ticker ? [`종목코드 ${t.ticker}를 찾지 못했습니다. 코드를 잘못 입력하면 보유 종목에 더해지지 않습니다`] : []);
 
   // ③ 미국 거래는 거래일 환율로 확정
   const date = formDate(), needFx = rows.filter(t => t.market === 'US' && t._fxDate !== date);
   if (needFx.length) {
     const fx = await within(fetchUsdKrwOnDate(date), 8000);
-    for (const t of needFx) if (fx > 0) { t.avgFx = fx; t._fxDate = date; }
+    for (const t of needFx) {
+      if (fx > 0) { t.avgFx = fx; t._fxDate = date; delete t.fxGuess; }
+      else t.fxGuess = true;
+    }
     if (rows.some(t => t.market === 'US' && !(t.avgFx > 0))) {
       alert(`미국 종목 거래의 환율을 가져오지 못했습니다 (${date}). 네트워크 상태를 확인해주세요.`);
       return;
     }
-    if (!(fx > 0)) notes.push(`${date} 환율을 가져오지 못해 ${fmtNum(needFx[0].avgFx)}원으로 저장합니다`);
+    if (!(fx > 0)) notes.push(`${date} 환율을 가져오지 못해 ${fmtNum(needFx[0].avgFx)}원으로 저장합니다. 나중에 이 기록을 '수정'으로 열어 다시 저장하면 그날 환율로 바뀝니다`);
   }
   refreshRowInfo();
 
-  // ④ 수정 중이던 기록이 다른 창에서 지워졌거나 잠겼는지
-  pullFromStorage();
-  if (journalEditing && isBaselineLocked(journalEditing.id)) { alert('다른 창에서 기준점을 확정해 이 기록은 잠겼습니다. 수정하지 않았습니다.'); return; }
-  if (journalEditing && !journalLog.some(e => e.id === journalEditing.id)) {
-    if (!confirm('수정하던 기록이 다른 창에서 삭제됐습니다.\n새 기록으로 저장할까요?')) return;
-    journalEditing = null;
+  // ④ 수정 중이던 기록이 다른 창에서 바뀌었는지
+  for (let why; (why = editConflict());) {
+    if (why === 'locked') { alert('다른 창에서 기준점을 확정해 이 기록은 잠겼습니다. 수정하지 않았습니다.'); return; }
+    const go = await ask(why === 'gone' ? '다른 창에서 지운 기록입니다' : '다른 창에서 이미 고친 기록입니다', [
+      why === 'gone' ? '수정하던 기록이 그 사이 삭제됐습니다. 지금 입력한 내용을 새 기록으로 저장할까요?' : '이 화면을 연 뒤에 다른 창에서 같은 기록을 고쳤습니다. 지금 입력한 내용으로 바꾸면 다른 창에서 고친 내용은 사라집니다.',
+    ], [
+      { label: '돌아가기', value: null, main: true },
+      { label: why === 'gone' ? '새 기록으로 저장' : '지금 입력한 내용으로 저장', value: 'go' },
+    ]);
+    if (!go) return;
+    pullFromStorage();
+    const now = journalLog.find(e => e.id === journalEditing.id);
+    if (now) Object.assign(journalEditing, { date: now.date, time: now.time, originalEntry: JSON.parse(JSON.stringify(now)) });
+    else { journalEditing = null; for (const t of journalTrades) delete t._orig; }
+  }
+
+  // 거래는 그대로 두고 제목·설명만 고쳤으면 수량과 실현손익을 다시 계산하지 않는다
+  const typedTitle = document.getElementById('j-title').value.trim(), desc = document.getElementById('j-desc').value.trim();
+  const orig = journalEditing && journalEditing.originalEntry;
+  if (orig && date === orig.date && rows.length === orig.trades.length && rows.every((t, i) => {
+    const o = orig.trades[i];
+    return t._orig && tradeKey(t) === tradeKey(o) && t.type === o.type && t.qty === o.qty && t.price === o.price && (!o.avgFx || nearNum(t.avgFx, o.avgFx)) && !t.fxGuess === !o.fxGuess;
+  })) {
+    const e = journalLog.find(x => x.id === journalEditing.id);
+    if (typedTitle && typedTitle !== generateJournalTitle(orig.trades)) e.title = typedTitle;
+    else e.title = generateJournalTitle(e.trades);
+    e.desc = desc;
+    saveJournal();
+    resetTradeForm();
+    journalNotice = ['저장했습니다. 거래 내용은 그대로입니다'];
+    renderJournalContent();
+    return;
   }
 
   // ⑤ 이미 지금 수량에 들어 있을 수 있는 거래는 두 번 더해지지 않도록 묻는다
-  const entryId = formEntry([]).id;
-  const maybe = [];
+  const maybe = [], seq = newEntryId();
   for (const t of rows) {
-    if (journalEditing && t._orig && date === journalEditing.date) continue;
-    delete t.noEffect; delete t.noPnl;
-    const by = includedBy(formEntry([t]).trades[0], date, entryId);
-    if (by) maybe.push({ t, by });
+    delete t._ans;
+    if (t._orig && t._orig.at === rowSpot(t)) continue;
+    const { id, trades: [x] } = formEntry([t]), by = includedBy(x, date, x.seq || id);
+    if (by && by.sure) t._ans = { at: rowSpot(t), seq };
+    else if (by) maybe.push({ t, by });
   }
   const pick = list => ask('이미 지금 수량에 들어 있는 거래인가요?', [
     ...list.map(({ t }) => `• ${shortDate(date)} ${stockLabel(t)} ${t.type === 'sell' ? '매도' : '매수'} ${fmtQty(t.qty, t.market)}`),
     ...new Set(list.map(x => x.by.why)),
-    '그때 맞춘 수량에 이 거래가 포함돼 있었다면 다시 더하지 않아야 합니다.',
+    '그 수량에 이 거래가 이미 포함돼 있었다면 다시 더하거나 빼지 않아야 합니다.',
   ], [
     { label: '이미 들어 있음 — 기록만 남기기', value: 'in', main: true },
     { label: '새 거래 — 수량에 반영', value: 'new' },
@@ -4844,25 +5237,35 @@ async function doSaveEntry() {
     for (const x of maybe) {
       const one = all === 'each' ? await pick([x]) : all;
       if (!one) return;
-      if (one === 'in') { x.t.noEffect = x.by.flag; if (x.by.flag === 'base') x.t.noPnl = true; }
+      if (x.by.late) x.t._ans = { at: rowSpot(x.t), ...(one === 'new' && { seq }) };
+      else if (one === 'in') x.t._ans = { at: rowSpot(x.t), noEffect: x.by.flag, ...(x.by.flag === 'base' && { noPnl: true }), ...(x.by.id && { inAdj: x.by.id }) };
     }
   }
 
-  // ⑥ 같은 날 먼저 저장한 '보유보다 많이 판' 매도가 있으면, 그 매도를 채우는 매수인지 묻는다
+  // ⑥ 같은 날 먼저 저장한 '보유보다 많이 판' 매도가 있으면, 그 매도보다 앞서 산 것인지 묻는다
   let plan = planEntry(formEntry(rows));
-  for (const f of plan.filled) {
-    const t = journalTrades[f.t._i];
-    if (f.date !== date || t.after !== undefined) continue;
-    const yes = await ask('먼저 저장한 매도보다 앞서 산 주식인가요?', [
-      `${shortDate(date)} ${stockLabel(f.sell)} 매도 ${fmtQty(f.sell.qty, f.sell.market)}는 그때 보유보다 많이 판 것으로 저장돼 있습니다.`,
-      `지금 입력한 매수 ${fmtQty(t.qty, t.market)} 중 ${fmtQty(f.qty, t.market)}가 그때 판 주식이면 보유 수량에 더하지 않습니다.`,
-    ], [
+  for (let f; (f = plan.filled.find(f => f.date === date && !rowMarks(journalTrades[f.t._i]).after)); plan = planEntry(formEntry(rows))) {
+    const t = journalTrades[f.t._i], label = `${shortDate(date)} ${stockLabel(f.sell)}`, bought = `지금 입력한 매수 ${fmtQty(t.qty, t.market)}`;
+    const sellText = x => `매도 ${fmtQty(x.t.qty, t.market)} (${fmtPx(x.t.price, t.market)})`;
+    const when = list => ask('먼저 저장한 매도보다 앞서 산 주식인가요?', f.day.length === 1 ? [
+      `${label} 매도 ${fmtQty(f.sell.qty, t.market)}는 그때 보유보다 많이 판 것으로 저장돼 있습니다.`,
+      `${bought} 중 ${fmtQty(f.qty, t.market)}가 그때 판 주식이면 보유 수량에 더하지 않습니다.`,
+    ] : list.length > 1 ? [
+      `${label} 매도 ${list.length}건이 보유보다 많이 판 것으로 저장돼 있습니다.`, ...list.map(x => '• ' + sellText(x)),
+      `${bought}가 이 매도들보다 앞서 산 것이면, 이미 판 만큼은 보유 수량에 더하지 않습니다.`,
+    ] : [`${label} ${sellText(list[0])}`, `${bought}를 이 매도보다 먼저 샀는지 골라 주세요.`], [
       { label: '네, 팔기 전에 산 주식', value: 'yes', main: true },
       { label: '아니요, 팔고 나서 새로 산 주식', value: 'no' },
+      ...(list.length > 1 ? [{ label: '그 사이에 산 주식 — 하나씩 고르기', value: 'each' }] : []),
       { label: '돌아가기', value: null },
     ]);
-    if (!yes) return;
-    t.after = yes === 'yes' ? '' : f.id;
+    const all = await when(f.day), sold = [];
+    for (const x of f.day) {
+      const one = all === 'each' ? await when([x]) : all;
+      if (!one) return;
+      if (one === 'no') sold.push(x);
+    }
+    t._ans = { ...rowMarks(t), at: rowSpot(t), after: sold.map(x => tidOf(x.e, x.t)) };
   }
 
   // ⑦ 의심스러운 점은 한 번에 모아 보여주고 확인받는다
@@ -4874,7 +5277,7 @@ async function doSaveEntry() {
       ...warns.map(w => (w.i < 0 ? '' : `• ${stockLabel(journalTrades[w.i])}: `) + w.text), ...notes,
     ], [
       { label: '돌아가서 확인', value: null, main: true },
-      ...(dups.size ? [{ label: `이미 저장된 ${dups.size}건은 빼고 저장`, value: 'skip' }] : []),
+      ...(dups.size ? [{ label: `겹치는 ${dups.size}건은 빼고 저장`, value: 'skip' }] : []),
       { label: '그대로 저장', value: 'go' },
     ]);
     if (!go) return;
@@ -4888,15 +5291,15 @@ async function doSaveEntry() {
   }
 
   // ⑧ 묻는 동안 다른 창에서 바뀌었을 수 있으니 최신 값으로 다시 계산해 저장
-  pullFromStorage();
+  if (editConflict()) { alert('저장하는 사이 이 기록이 다른 창에서 바뀌어 아직 저장하지 않았습니다. 저장을 다시 눌러 주세요.'); return; }
+  alignRows();
   plan = planEntry(formEntry(rows));
   const entry = plan.entry, old = journalEditing;
-  const typedTitle = document.getElementById('j-title').value.trim();
   // 제목을 직접 고치지 않았으면 새 거래 내용으로 다시 만든다
   const autoTitle = !typedTitle || (old && typedTitle === generateJournalTitle(old.originalEntry.trades));
   for (const t of entry.trades) delete t._i;
   entry.title = autoTitle ? generateJournalTitle(entry.trades) : typedTitle;
-  entry.desc = document.getElementById('j-desc').value.trim();
+  entry.desc = desc;
   const now = new Date();
   entry.time = old ? (date === old.date ? old.time : '') : date === todayKey() ? now.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }) : '';
   applyPlan(plan);
@@ -4918,7 +5321,7 @@ async function doSaveEntry() {
 
 // 거래 입력 취소 — 저장 전에는 아무것도 바뀌지 않았으므로 화면만 닫는다
 function cancelTradeInput() {
-  if (savingEntry) return;
+  if (savingEntry || !leaveForm()) return;
   resetTradeForm();
   renderJournalContent();
 }
@@ -4951,20 +5354,24 @@ function migrateUsRealizedKRW(rateLoaded) {
   return changed;
 }
 
-function deleteJournalEntry(entryId) {
-  pullFromStorage();
-  const entry = journalLog.find(j => j.id === entryId);
+async function deleteJournalEntry(entryId) {
+  const find = () => { pullFromStorage(); return journalLog.find(j => j.id === entryId); };
+  let entry = find();
+  if (entry && !isBaselineLocked(entryId)) {
+    if (!await linkGoneAccts(entry.trades)) return;
+    entry = find();
+  }
   if (!entry) { renderJournalContent(); return; }
   const rest = journalLog.filter(j => j.id !== entryId);
   if (isBaselineLocked(entryId)) {
-    if (!confirm('📌 기준점 이전 기록입니다.\n잔고·실현손익에는 영향 없이 기록만 삭제합니다. 계속할까요?')) return;
+    if (!await confirmFresh('📌 기준점 이전 기록입니다.\n잔고·실현손익에는 영향 없이 기록만 삭제합니다. 계속할까요?')) return;
     journalLog = rest;
     saveJournal();
     journalNotice = ['기록을 삭제했습니다 (수량·실현손익은 그대로)'];
   } else {
     const plan = planJournalChange(rest, entryId), lines = describePlan(plan);
     const warn = plan.laterShort.map(x => `⚠️ ${shortDate(x.date)}에 판 ${stockLabel(x.t)} ${fmtQty(x.t.qty, x.t.market)}가 그때 보유(${fmtQty(x.have, x.t.market)})보다 많아집니다`);
-    if (!confirm(`이 기록을 삭제할까요?\n${entry.date} ${entry.title || ''}\n\n${[...lines, ...warn].map(l => '· ' + l).join('\n')}`)) return;
+    if (!await confirmFresh(`이 기록을 삭제할까요?\n${entry.date} ${entry.title || ''}\n\n${[...lines, ...warn].map(l => '· ' + l).join('\n')}`)) return;
     applyPlan(plan);
     journalNotice = ['기록을 삭제했습니다', ...lines];
   }
@@ -4975,9 +5382,13 @@ function deleteJournalEntry(entryId) {
   refreshAll();
 }
 
-function editJournalEntry(entryId) {
-  pullFromStorage();
-  const entry = journalLog.find(j => j.id === entryId);
+async function editJournalEntry(entryId) {
+  const find = () => { pullFromStorage(); return journalLog.find(j => j.id === entryId); };
+  let entry = find();
+  if (entry && !isBaselineLocked(entryId)) {
+    if (!await linkGoneAccts(entry.trades)) return;
+    entry = find();
+  }
   if (!entry) { renderJournalContent(); return; }
   if (isBaselineLocked(entryId)) {
     alert(`📌 기준점(${journalBaseline.date}) 확정 이전 기록은 잔고 보호를 위해 수정할 수 없습니다.\n수정이 필요하면 손익 계좌(📊)에서 기준점을 해제하세요.`);
@@ -4985,11 +5396,13 @@ function editJournalEntry(entryId) {
   }
   // 화면에 불러오기만 한다 — 기록과 수량은 [수정 저장]을 눌렀을 때 한 번에 바뀐다
   resetTradeForm();
-  journalTrades = entry.trades.map(({ acct, ticker, market, name, type, qty, price, avgFx, noEffect, noPnl, after }) => ({
-    acct: acct || '', ticker, market, name, type, qty, price, avgFx: avgFx || 0,
-    ...(noEffect && { noEffect }), ...(noPnl && { noPnl }), ...(after !== undefined && { after }),
-    _orig: true, _fxDate: avgFx > 0 ? entry.date : ''
-  }));
+  journalTrades = entry.trades.map(t => {
+    const { acct, ticker, market, name, type, qty, price, avgFx, fxGuess } = t;
+    return {
+      acct: acct || '', ticker, market, name, type, qty, price, avgFx: avgFx || 0, ...(fxGuess && { fxGuess }),
+      ...(t.okGone && { _goneAcct: acct || '' }), _orig: { at: entry.date + '|' + tradeKey(t), tid: tidOf(entry, t), ...pickMarks(t) }, _noAcct: !acct, _fxDate: avgFx > 0 && !fxGuess ? entry.date : ''
+    };
+  });
   journalEditing = {
     id: entry.id, title: entry.title, desc: entry.desc,
     date: entry.date, time: entry.time, originalEntry: JSON.parse(JSON.stringify(entry))
@@ -5318,26 +5731,49 @@ function updateExpandAllBtn() {
   btn.title = allExpanded ? '모두 접기' : '모두 펼치기';
 }
 
-function renameAcct(oldName) {
-  const name = (prompt(`계좌명 변경: "${oldName || '미지정'}"`, oldName) || '').trim();
-  if (!name || name === oldName) return;
+async function renameAcct(oldName) {
   pullFromStorage();
+  const name = (await promptFresh(`계좌명 변경: "${oldName || '미지정'}"`, oldName) || '').trim();
+  if (!name || name === oldName) return;
   if (acctList().includes(name)) {
     alert(`'${name}' 계좌가 이미 있습니다.\n두 계좌를 합치려면 종목마다 '종목 편집'에서 계좌를 바꿔 주세요.`);
     return;
   }
+  const had = new Set(runCheck().diff.filter(it => it.acct === oldName).map(it => it.ticker));
   // 보유 종목·연간 손익·거래 기록·기준점의 계좌명을 모두 함께 바꾼다
   for (const s of pf) if ((s.acct || '') === oldName) s.acct = name;
   for (const a of yearAccounts) if ((a.name || '') === oldName) a.name = name;
   save();
   saveYear();
   renameAcctInRecords(oldName, name);
+  // 예전에 같은 이름으로 남겨 둔 기록과 이어져 합계가 달라진 종목은 지금 수량을 '수량 맞춤'으로 남긴다
+  const apart = runCheck().diff.filter(it => it.acct === name && !had.has(it.ticker));
+  if (apart.length) recordAdjust(apart.map(it => adjustTrade(it, it.app)), `수량 맞춤: 계좌명 변경 (${apart.length}개 종목)`);
   syncYearAccounts();
   render();
 }
 // 거래 기록과 기준점의 계좌명을 바꾼다 (수량·실현손익은 그대로)
+// 옛 이름으로 남은 기록을 지금 계좌에 잇는다 (보유 수량과 실현손익 합계는 그대로)
+function linkRecords(from, to) {
+  const joins = [...new Set(journalLog.flatMap(e => (e.trades || []).map(tradeKey)))].filter(k => k.startsWith(from + '|')).map(k => {
+    const dest = to + k.slice(from.length);
+    return { dest, join: joinOf(k, dest), typed: lastTyped(k, dest) };
+  });
+  renameAcctInRecords(from, to);
+  for (const { dest, typed } of joins) keepTyped(dest, typed);
+  save();
+  // 두 계좌에서 따로 이어 오던 종목이면 합친 기록으로 다시 맞춘다
+  for (const { dest, join } of joins) if (offBy(dest) === 2 && Math.abs(join.sum - heldState(dest).qty) < QTY_EPS) rejoin(join);
+  // 연간 손익에 그 계좌가 따로 남아 있으면(계좌 미지정) 금년 실현손익도 함께 옮긴다
+  const old = yearAccounts.find(a => (a.name || '') === from);
+  if (old && old.realized) {
+    addRealized(to, old.realized);
+    old.realized = 0;
+  }
+  syncYearAccounts();
+}
 function renameAcctInRecords(from, to) {
-  for (const e of journalLog) for (const t of (e.trades || [])) if ((t.acct || '') === from) t.acct = to;
+  for (const e of journalLog) for (const t of (e.trades || [])) if ((t.acct || '') === from) { t.acct = to; delete t.okGone; }
   saveJournal();
   if (journalBaseline) {
     const sums = journalBaseline.realizedByAcct || {}, held = journalBaseline.holdings || {};
@@ -5386,8 +5822,8 @@ function saveApiKey() {
 async function loadDemo() {
   pullFromStorage();
   const hasData = pf.length || journalLog.length || dailyPnl.length || yearAccounts.length;
-  if (hasData && !confirm(`기존 데이터를 견본으로 덮어씁니다. 계속할까요?\n(보유 ${pf.length}종목 · 거래 기록 ${journalLog.length}건 · 일별 손익 ${dailyPnl.length}일)`)) return;
-  if (hasData && !keepUndo('견본 데이터 불러오기')) return;
+  if (hasData && !await confirmFresh(`기존 데이터를 견본으로 덮어씁니다. 계속할까요?\n(보유 ${pf.length}종목 · 거래 기록 ${journalLog.length}건 · 일별 손익 ${dailyPnl.length}일)`)) return;
+  if (hasData && !await keepUndo('견본 데이터 불러오기', true)) return;
   try {
     const r = await fetch('/demo_portfolio.json');
     const data = await r.json();
@@ -5398,6 +5834,7 @@ async function loadDemo() {
     if (Array.isArray(data.yearAccounts)) { yearAccounts = data.yearAccounts; saveYear(); }
     if (Array.isArray(data.journalLog)) { journalLog = data.journalLog; saveJournal(); }
     if (Array.isArray(data.dailyPnl)) { dailyPnl = data.dailyPnl; saveDailyPnl(); }
+    if (hasData) sealUndo();
     appKey = ''; appSecret = '';
     localStorage.removeItem('kis_key');
     localStorage.removeItem('kis_secret');
@@ -5462,7 +5899,7 @@ function importData(e) {
   e.target.value = '';
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = function(ev) {
+  reader.onload = async function(ev) {
     let data = null;
     try { data = JSON.parse(ev.target.result); } catch(err) {}
     if (!data || !(Array.isArray(data.portfolio) || Array.isArray(data.journalLog) || Array.isArray(data.yearAccounts) || data.prevYearEndVal > 0)) {
@@ -5480,7 +5917,7 @@ function importData(e) {
         if (lost.length > 5) msg += `\n· 그 밖에 ${lost.length - 5}건`;
       }
     }
-    if (!confirm(msg) || !keepUndo('가져오기')) return;
+    if (!await confirmFresh(msg) || !await keepUndo('가져오기', true)) return;
     if (data.appKey) { appKey = data.appKey; localStorage.setItem('kis_key', appKey); document.getElementById('api-key').value = appKey; }
     if (data.appSecret) { appSecret = data.appSecret; localStorage.setItem('kis_secret', appSecret); document.getElementById('api-secret').value = appSecret; }
     if (Array.isArray(data.portfolio)) { pf = data.portfolio; save(); }
@@ -5506,6 +5943,7 @@ function importData(e) {
     localStorage.removeItem('kis_token');
     localStorage.removeItem('kis_token_exp');
     px = {};
+    sealUndo();
     render();
     refreshAll();
     alert('가져오기 완료' + mergeNote);
