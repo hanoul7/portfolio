@@ -200,14 +200,17 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
   display: inline-block;
 }
 .acct-head { padding: 6px 6px 8px; cursor: pointer; }
-.acct-line { display: flex; align-items: center; gap: 10px; }
-.acct-btn { flex: none; border: 1px solid var(--border2); border-radius: 8px; background: none; color: var(--text2); font: 500 12px var(--sans); padding: 5px 10px; white-space: nowrap; cursor: pointer; }
+.acct-day { font: 800 21px var(--mono); letter-spacing: -0.03em; color: var(--text); white-space: nowrap; overflow: hidden; }
+.acct-day span { margin-right: 6px; font: 400 11px var(--sans); letter-spacing: 0; color: var(--text3); }
+.acct-day small, .hold-main small { font-size: 0.75em; }
+.acct-line { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px 10px; }
+.acct-btn { flex: none; margin-left: auto; border: 1px solid var(--border2); border-radius: 8px; background: none; color: var(--text2); font: 500 12px var(--sans); padding: 5px 10px; white-space: nowrap; cursor: pointer; }
 .acct-btns { display: flex; justify-content: center; gap: 8px; padding-top: 8px; }
-.acct-btns .acct-btn { padding: 6px 18px; }
-.acct-eval { flex: 1; min-width: 0; font-size: 20px; font-weight: 800; font-family: var(--mono); letter-spacing: -0.03em; color: var(--text); white-space: nowrap; overflow: hidden; }
-.acct-parts { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 2px; font-family: var(--mono); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.acct-btns .acct-btn { margin: 0; padding: 6px 18px; }
+.acct-parts { display: grid; gap: 1px; font-family: var(--mono); font-size: 12px; font-weight: 600; letter-spacing: -0.03em; white-space: nowrap; }
+.acct-eval { font-size: 15px; color: var(--text); }
 .acct-parts span { font: 400 11px var(--sans); color: var(--text3); }
-/* 종목 줄: 이름·평가금액 / 수량·오늘 */
+/* 종목 줄: 이름·오늘 / 수량·평가금액 */
 .stock-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 10px; align-items: baseline; padding: 8px; border-top: 1px solid var(--border); border-radius: 8px; white-space: nowrap; font-family: var(--mono); cursor: pointer; }
 .stock-row > :nth-child(even) { text-align: right; }
 .stock-row:hover { background: var(--bg3); }
@@ -219,10 +222,11 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
 .move-name b { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font: 600 13px/18px var(--sans); color: var(--text); }
 .move-name span { font-size: 11px; font-weight: 400; color: var(--text3); }
 .row-name { font: 600 14px var(--sans); color: var(--text); overflow: hidden; text-overflow: ellipsis; }
-.row-eval { font-size: 16px; font-weight: 700; letter-spacing: -0.03em; color: var(--text); }
+.row-day { font-size: 16px; font-weight: 700; letter-spacing: -0.04em; color: var(--text2); }
+.row-day small { font-size: 12px; }
 .row-qty { font-size: 14px; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
 .row-qty span { font-size: 11px; font-weight: 400; letter-spacing: -0.04em; color: var(--text3); }
-.row-day { font-size: 12px; font-weight: 600; letter-spacing: -0.04em; color: var(--text2); }
+.row-eval { font-size: 14px; font-weight: 600; letter-spacing: -0.03em; color: var(--text); }
 
 /* 시장 정보 그리드 */
 .market-grid {
@@ -320,11 +324,12 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
   padding-right: 24px;
 }
 .stock-code { font-size: 10px; font-weight: 400; font-family: var(--mono); color: var(--text3); margin-left: 2px; }
-/* 보유 수량·평단 | 평가금액·비중 */
+/* 큰 글씨 두 칸과 그 아래 작은 글씨 두 칸 */
 .stock-hold { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; margin-top: 6px; }
 .stock-hold > :nth-child(even) { text-align: right; }
 .hold-main { font-size: 18px; font-weight: 700; font-family: var(--mono); letter-spacing: -0.03em; color: var(--text); white-space: nowrap; overflow: hidden; }
-.hold-sub { font-size: 11px; font-family: var(--mono); color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hold-main.sm { align-self: end; font-size: 15px; }
+.hold-sub { font-size: 11px; line-height: 16px; font-family: var(--mono); color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .stock-header { margin-bottom: 8px; }
 .list-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; font-size: 13px; font-weight: 700; color: var(--text); white-space: nowrap; }
 .stock-bar { height: 3px; border-radius: 2px; background: var(--border); margin-top: 8px; overflow: hidden; }
@@ -349,8 +354,8 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
 .stock-detail { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.05fr) minmax(0, 1.05fr); gap: 8px; margin-top: 8px; white-space: nowrap; }
 .detail-item { text-align: center; font-family: var(--mono); }
 .detail-label { font-size: 10px; font-family: var(--sans); color: var(--text3); margin-bottom: 1px; }
-.detail-gain { font-size: 13px; font-weight: 700; overflow: hidden; }
-.detail-sub { font-size: 10px; }
+.detail-gain { font-size: 14px; font-weight: 700; letter-spacing: -0.04em; overflow: hidden; }
+.detail-sub { font-size: 11px; letter-spacing: -0.03em; color: var(--text2); }
 
 .del-btn {
   position: absolute; top: 10px; right: 10px;
@@ -469,6 +474,7 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
 .q-close { flex: none; width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--border); background: var(--bg3); color: var(--text2); font-size: 13px; cursor: pointer; }
 .q-hold { border: 1px solid var(--border); border-radius: 14px; background: var(--bg3); padding: 12px 14px; margin-bottom: 14px; }
 .q-hold .hold-main { font-size: 21px; }
+.q-hold .day b { font-size: 15px; }
 .q-box { width: 100%; box-sizing: border-box; border: 1px solid var(--border2); border-radius: 10px; background: var(--bg2); color: var(--text); font: 600 17px var(--mono); padding: 10px 12px; }
 .q-box::placeholder { color: var(--text3); opacity: 0.6; font-weight: 400; }
 .q-cap { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 28px; font-size: 11px; color: var(--text3); margin-bottom: 4px; }
@@ -640,7 +646,15 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
 
   <!-- 요약 카드 -->
   <div id="account-summary-area"></div>
-  <div class="summary-row" style="margin-bottom:6px">
+  <div class="summary-row">
+    <div class="card summary-wide" id="today-card" style="transition:background 0.3s;cursor:pointer" onclick="showTodayDetail()">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <div class="card-label" style="margin:0">오늘 손익</div>
+        <div class="seg" onclick="event.stopPropagation()"><button data-day-mode="hts" onclick="setDayMode('hts')">HTS 기준</button><button data-day-mode="kst0" onclick="setDayMode('kst0')">자정 기준</button></div>
+      </div>
+      <div class="card-value lg" id="s-today" style="margin-top:2px">—</div>
+      <div class="day-parts" id="s-time"></div>
+    </div>
     <div class="card" id="eval-card" style="cursor:pointer" onclick="openChartModal()">
       <div class="card-label">평가 총액</div>
       <div class="card-value sm" id="s-eval">—</div>
@@ -650,16 +664,6 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
       <div class="card-label">총 손익</div>
       <div class="card-value sm" id="s-pnl">—</div>
       <div class="card-sub" id="s-pct">—</div>
-    </div>
-  </div>
-  <div class="summary-row" style="margin-bottom:10px">
-    <div class="card summary-wide" id="today-card" style="transition:background 0.3s;cursor:pointer" onclick="showTodayDetail()">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <div class="card-label" style="margin:0">오늘 손익</div>
-        <div class="seg" onclick="event.stopPropagation()"><button data-day-mode="hts" onclick="setDayMode('hts')">HTS 기준</button><button data-day-mode="kst0" onclick="setDayMode('kst0')">자정 기준</button></div>
-      </div>
-      <div class="card-value sm" id="s-today" style="margin-top:2px">—</div>
-      <div class="day-parts" id="s-time"></div>
     </div>
     <button class="card summary-wide div-card" onclick="openDividends()"><span><span id="div-year">배당금</span> <b id="div-total">—</b></span><span class="div-add" id="div-add">＋ 넣기</span></button>
   </div>
@@ -3625,7 +3629,7 @@ function renderList() {
       const alpha = (0.03 + intensity * 0.10).toFixed(2);
       groupBg = yg >= 0 ? `rgba(16,185,129,${alpha})` : `rgba(239,68,68,${alpha})`;
       groupBorder = yg >= 0 ? `rgba(16,185,129,${(0.15 + intensity * 0.25).toFixed(2)})` : `rgba(239,68,68,${(0.15 + intensity * 0.25).toFixed(2)})`;
-      yearHtml = `<div><span>금년 손익</span> <b class="${signCls(Math.round(yg))}">${wonSign(yg)} (${pctSign(yPct)})</b></div>`;
+      yearHtml = `<div><span>금년</span> <b class="${signCls(Math.round(yg))}">${wonSign(yg)} (${pctSign(yPct)})</b></div>`;
     }
 
     // 비중
@@ -3645,8 +3649,8 @@ function renderList() {
             <div style="flex:1;min-width:40px;height:4px;border-radius:2px;background:var(--border);overflow:hidden"><div style="height:100%;border-radius:2px;background:${nameClr};width:${Math.min(weight,100)}%;opacity:0.7"></div></div>
             <span style="font-size:10px;font-family:var(--mono);color:var(--text3);white-space:nowrap">${weight.toFixed(1)}%</span>
           </div>
-          <div class="acct-line"><div class="acct-eval">${fmt(stat.eval)}원</div>${view ? btn(0, '접기 ▴') : btn(1, `종목 ${stocks.length}개 ▾`)}</div>
-          <div class="acct-parts"><div><span>오늘</span> <b class="${signCls(stat.day.pnl)}">${stat.day.ready ? `${wonSign(stat.day.pnl)} (${pctSign(stat.day.pct)})` : '—'}</b></div>${yearHtml}</div>
+          <div class="acct-day ${signCls(stat.day.pnl)}"><span>오늘</span>${stat.day.ready ? `${wonSign(stat.day.pnl)} <small>(${pctSign(stat.day.pct)})</small>` : '—'}</div>
+          <div class="acct-line"><div class="acct-parts"><div><span>평가</span> <b class="acct-eval">${fmt(stat.eval)}원</b></div>${yearHtml}</div>${view ? btn(0, '접기 ▴') : btn(1, `종목 ${stocks.length}개 ▾`)}</div>
         </div>
         ${stocksHtml}
       </div>`;
@@ -3655,11 +3659,11 @@ function renderList() {
 }
 
 function fitCardFonts() {
-  for (const el of document.querySelectorAll('.hold-main, .detail-gain, .card-value, .acct-eval')) {
+  for (const el of document.querySelectorAll('.hold-main, .detail-gain, .card-value, .acct-day')) {
     if (el.style.fontSize) el.style.fontSize = '';
     if (el.scrollWidth <= el.clientWidth + 1) continue;
     let size = parseFloat(getComputedStyle(el).fontSize);
-    while (el.scrollWidth > el.clientWidth + 1 && size > 10) el.style.fontSize = (size -= 0.5) + 'px';
+    while (el.scrollWidth > el.clientWidth + 1 && size > 8) el.style.fontSize = (size -= 0.5) + 'px';
   }
 }
 
@@ -3675,11 +3679,12 @@ function renderMoveRow(s) {
 }
 function renderStockRow(s) {
   const p = px[s.id], day = dayNow.of.get(s.id), pct = dayPct(p);
-  const ev = p ? fmt(p.priceKrw * s.qty) + '원' : `<span style="font-weight:400;font-size:12px;color:var(--text3)">${refreshing ? '조회 중' : '시세 없음'}</span>`;
+  const none = text => `<span style="font-weight:400;font-size:12px;color:var(--text3)">${text}</span>`;
   return `<div class="stock-row ${moveCls(s)}" onclick="openStock('${s.id}')">
-    <div class="row-name">${esc(s.name || s.ticker)}</div><div class="row-eval">${ev}</div>
+    <div class="row-name">${esc(s.name || s.ticker)}</div>
+    <div class="row-day ${signCls(day.pnl)}">${!p ? none(refreshing ? '조회 중' : '시세 없음') : s.market === 'MANUAL' || !day.known ? none('—') : `${wonSign(day.pnl)} <small>(${pctSign(pct)})</small>`}</div>
     <div class="row-qty">${fmtQty(s.qty, s.market)}${p ? ` <span>× ${fmtPx(p.priceLocal, s.market)}</span>` : ''}</div>
-    <div class="row-day ${signCls(day.pnl)}">${s.market !== 'MANUAL' && day.known ? `${wonSign(day.pnl)} (${pctSign(pct)})` : ''}</div>
+    <div class="row-eval">${p ? fmt(p.priceKrw * s.qty) + '원' : ''}</div>
   </div>`;
 }
 function renderStockCard(s, totalEval) {
@@ -3692,7 +3697,6 @@ function renderStockCard(s, totalEval) {
   const metal = s.market === 'GOLD' || s.market === 'SILVER';
   const head = `<button class="del-btn" onclick="event.stopPropagation();delStock('${s.id}')">✕</button>
       <div class="stock-name">${esc(s.name)} ${badge} <span class="stock-code">${esc(metal ? (p && p.name) || '' : s.market === 'MANUAL' ? '' : s.ticker)}</span></div>`;
-  const held = `<div class="hold-main">${fmtQty(s.qty, s.market)}</div>`, avg = `<div class="hold-sub">평단 ${fmtPx(s.avg, s.market)}</div>`;
   const card = (cls, style, body) => `
     <div class="stock-card ${cls}" onclick="openStock('${s.id}')" style="cursor:pointer;${style}">
       ${head}
@@ -3700,21 +3704,21 @@ function renderStockCard(s, totalEval) {
     </div>`;
   if (!p) {
     const why = s.market === 'MANUAL' ? '종목 편집에서 현재가를 넣어 주세요' : refreshing ? '조회 중...' : '시세를 받지 못했습니다';
-    return card('', '', `<div class="stock-hold">${held}<div></div>${avg}<div></div></div><div class="loading-row"${refreshing ? '' : ' style="animation:none"'}>${why}</div>`);
+    return card('', '', `<div class="stock-hold"><div class="hold-main">${fmtQty(s.qty, s.market)}</div><div></div><div class="hold-sub">평단 ${fmtPx(s.avg, s.market)}</div><div></div></div><div class="loading-row"${refreshing ? '' : ' style="animation:none"'}>${why}</div>`);
   }
   const ev = p.priceKrw * s.qty, gain = ev - cost, gainPct = cost > 0 ? gain / cost * 100 : 0, weight = totalEval > 0 ? ev / totalEval * 100 : 0;
-  const day = dayNow.of.get(s.id), pct = dayPct(p), tag = dayTag(s.market, p), known = dayBase(p) > 0;
+  const day = dayNow.of.get(s.id), pct = dayPct(p), tag = dayTag(s.market, p);
   const step = Math.round(Math.min(Math.abs(gainPct) / 50, 1) * 10) / 10, rgb = gain >= 0 ? '16,185,129' : '239,68,68';
   const item = (label, value, cls, sub, subCls) => `<div class="detail-item"><div class="detail-label">${label}</div><div class="detail-gain ${cls}">${value}</div><div class="detail-sub ${subCls}">${sub}</div></div>`;
   return card(gain >= 0 ? 'up' : 'down', `background:rgba(${rgb},${(0.03 + step * 0.22).toFixed(2)});border-color:rgba(${rgb},${(step * 0.35).toFixed(2)});`, `
       <div class="stock-hold">
-        ${held}<div class="hold-main">${fmt(ev)}원</div>
-        ${avg}<div class="hold-sub">비중 ${weight.toFixed(1)}%</div>
+        <div class="hold-main ${signCls(day.pnl)}">${s.market === 'MANUAL' || !day.known ? '—' : `${wonSign(day.pnl)} <small>(${pctSign(pct)})</small>`}</div><div class="hold-main sm ${signCls(pct)}">${fmtPx(p.priceLocal, s.market)}</div>
+        <div class="hold-sub">오늘${tag ? ` · <span style="color:${tag.color};font-family:var(--sans)">${tag.text}</span>` : ''}</div><div class="hold-sub">현재가</div>
       </div>
       <div class="stock-bar"><i style="width:${Math.min(weight, 100)}%"></i></div>
       <div class="stock-detail">
-        ${item('현재가', fmtPx(p.priceLocal, s.market), signCls(pct), known ? pctSign(pct) : '', signCls(pct))}
-        ${item('오늘', day.known ? wonSign(day.pnl) : '—', signCls(day.pnl), tag ? `<span style="color:${tag.color};font-family:var(--sans)">${tag.text}</span>` : '', '')}
+        ${item('보유 · 평단', fmtQty(s.qty, s.market), '', fmtPx(s.avg, s.market), '')}
+        ${item('평가 · 비중', fmt(ev) + '원', '', weight.toFixed(1) + '%', '')}
         ${item('손익', wonSign(gain), signCls(Math.round(gain)), pctSign(gainPct), signCls(Math.round(gain)))}
       </div>`);
 }
@@ -3794,8 +3798,8 @@ function renderSummary() {
 
   // 오늘 손익 카드
   const day = daySum(dayNow.rows), te = document.getElementById('s-today');
-  te.innerHTML = day.ready ? `${wonSign(day.pnl)} <span style="font-size:14px">(${pctSign(day.pct)})</span>` : '—';
-  te.className = 'card-value sm ' + signCls(day.pnl);
+  te.innerHTML = day.ready ? `${wonSign(day.pnl)} <span style="font-size:18px">(${pctSign(day.pct)})</span>` : '—';
+  te.className = 'card-value lg ' + signCls(day.pnl);
   document.getElementById('s-time').innerHTML = dayGroups().map(g => `<div><span>${g.name}${g.tag ? ` <em style="font-style:normal;color:${g.tag.color}">${g.tag.text}</em>` : ''}</span><b class="${signCls(g.sum.pnl)}">${g.sum.ready ? wonSign(g.sum.pnl) : '—'}</b></div>`).join('');
   document.getElementById('today-card').style.background = day.ready && day.pnl ? `rgba(${day.pnl > 0 ? '16,185,129' : '239,68,68'},${(0.03 + Math.min(Math.abs(day.pct) / 5, 1) * 0.15).toFixed(2)})` : '';
   markDayMode();
@@ -4251,11 +4255,11 @@ function refreshQuick() {
   const s = findHeld(quick), p = s && px[s.id], day = s && dayNow.of.get(s.id);
   if (!s) { box.innerHTML = '<div class="hold-main">보유 0주</div><div class="hold-sub">지금은 갖고 있지 않은 종목입니다</div>'; return; }
   const cost = s.avg * s.qty * (s.market === 'US' ? s.avgFx || usdkrw : 1), ev = p ? p.priceKrw * s.qty : 0, gain = Math.round(ev - cost);
-  const sub = (name, text, n) => `<div class="hold-sub">${name} <b class="${signCls(n)}">${text}</b></div>`;
+  const sub = (name, text, n, cls = '') => `<div class="hold-sub${cls}">${name} <b class="${signCls(n)}">${text}</b></div>`;
   box.innerHTML = `<div class="stock-hold" style="margin:0">
     <div class="hold-main">${fmtQty(s.qty, s.market)}</div><div class="hold-main">${p ? fmt(ev) + '원' : '시세 없음'}</div>
+    ${p ? sub('현재가', fmtPx(p.priceLocal, s.market), 0, ' day') : '<div></div>'}${p && s.market !== 'MANUAL' && day && day.known ? sub('오늘', `${wonSign(day.pnl)} (${pctSign(dayPct(p))})`, day.pnl, ' day') : '<div></div>'}
     ${sub('평단', fmtPx(s.avg, s.market), 0)}${p ? sub('손익', `${wonSign(gain)} (${pctSign(cost > 0 ? gain / cost * 100 : 0)})`, gain) : '<div></div>'}
-    ${p ? sub('현재가', fmtPx(p.priceLocal, s.market), 0) : '<div></div>'}${p && s.market !== 'MANUAL' && day && day.known ? sub('오늘', `${wonSign(day.pnl)} (${pctSign(dayPct(p))})`, day.pnl) : '<div></div>'}
   </div>`;
   fitCardFonts();
 }
