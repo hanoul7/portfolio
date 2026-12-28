@@ -1974,6 +1974,17 @@ const opensAt = year => Date.UTC(year + 1, 0, 1) - 2 * 3600e3;   // 새해 1월 
 const bookOf = date => yearHistory.find(Y => date <= yearEnd(Y.year));   // 그 날짜를 담은 정산한 해 (없으면 올해)
 // 거래가 속한 날. 1월 1일은 미국 장이 쉬므로, 1월 1일로 적힌 미국 거래는 그 전날 밤(현지 12월 31일) 장의 거래다
 const tradeDay = (e, t) => t.market === 'US' && t.type !== 'adjust' && String(e.date).slice(5) === '01-01' ? yearEnd(yearOf(e.date) - 1) : e.date;
+const nyDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
+const savedAt = (e, t) => Number(String(t.seq || e.id).slice(0, 13)) || 0;
+const savedEve = (e, t, hours) => savedAt(e, t) > 1e12 && nyDate.format(savedAt(e, t) + hours * 3600e3) === dayBefore(e.date);   // 현지로 적은 날의 전날에 저장했다
+// 미국은 새벽에 사고판 것을 한국 날짜로 적으면 하루 뒤가 된다 → 적은 날의 장이 열리기 전(현지 새벽 4시 전)에 저장한 것이면 전날 장의 거래로 본다.
+// 토요일에 적은 것은 금요일 장의 것이고, 월요일 새벽에는 장이 없다
+const noNight = (e, t) => t.type !== 'adjust' && [1, 6].includes(new Date(e.date + 'T00:00:00Z').getUTCDay());
+const onEve = (e, t) => t.market === 'US' && (noNight(e, t) ? new Date(e.date + 'T00:00:00Z').getUTCDay() === 6 : savedEve(e, t, -4));
+const sessionDay = (e, t) => onEve(e, t) ? dayBefore(e.date) : tradeDay(e, t);
+// 적은 날의 장과 그 전날 장 가운데 어느 쪽의 거래인지 저장한 시각으로도 가려지지 않는 것.
+// 주간거래가 열리기 전(현지 전날 저녁 8시 전)에 저장했으면 전날 장의 것이 분명하다
+const vagueDay = (e, t) => t.market === 'US' && t.type !== 'adjust' && !noNight(e, t) && !savedEve(e, t, 4);
 // 거래 금액(원). fx = 거래에 환율이 없을 때 쓸 값
 const wonOf = (t, fx) => (t.price || 0) * (t.qty || 0) * (t.market !== 'US' ? 1 : t.avgFx || (t.cost && t.cost.fx) || t.prevAvgFx || fx || 0);
 const settledTo = () => yearHistory.length ? yearEnd(yearHistory[yearHistory.length - 1].year) : '';
@@ -1990,7 +2001,9 @@ function openYear(years = yearHistory) {
 // 받은 날이 든 해의 손익에 더한다. 정산한 해의 결과에도 그때그때 날짜로 더하므로 따로 저장해 두는 합계는 없다
 //   src  : '005930:KR|2026-09-29' = 어느 종목의 어느 배당락일 배당인지 (자동으로 찾은 것과 그것으로 이어 준 것)
 //   auto : 앱이 계산해 넣고 아직 사람이 고치지 않은 것. 거래 기록을 고쳐 그날 수량이 달라지면 함께 고친다
-//   qty, per : 계산에 쓴 수량과 주당 배당금 (직접 고치면 지운다), guess : 받은 날을 어림함, unsure : 그 뒤에 거래가 아닌데 수량이 바뀐 적이 있음
+//   qty, per : 계산에 쓴 수량과 주당 배당금 (직접 고치면 지운다), guess : 받은 날을 어림함, free : 세금을 떼지 않는 계좌로 계산함
+//   unsure : 기록만으로는 그날 수량이 확실하지 않음, alt : 배당락일로 적은 미국 거래가 다른 쪽 장의 것이었을 때의 수량
+//   link : 직접 넣은 것을 공시에서 찾은 배당과 같은 것으로 이어 둠 (그 배당을 따로 넣지 않는다). name = 이어 준 종목, not = 사람이 '아님'이라고 한 종목
 //   news : 아직 알리지 않은 것 ('new' 새로 넣음 / 'fix' 고침 / 'ask' 확인 필요), was, wasDate : 고치기 전 금액과 날짜
 //   off  : 손익에 세지 않는 것 (divOff에 따로 둔다). 'ask' 받았는지 확인이 필요함(why = 까닭) / 'no' 사람이 뺌 — 다시 찾아도 넣지 않는다 / 'gone' 거래 기록이 바뀌어 빠짐
 const divBetween = (from, to, list = dividends, name) => list.reduce((n, d) => n + (d.date > from && d.date <= to && (name === undefined || (d.acct || '') === name) ? d.amount : 0), 0);
@@ -2020,11 +2033,11 @@ function changeDivs(change) {
 }
 // 세금: 국내 15.4%, 미국 15%를 떼고 들어온다. ISA·연금 계좌는 받을 때 떼지 않고, 금융소득에도 들어가지 않는다
 const taxFree = acct => /ISA|IRP|연금/i.test(acct || '');
-// 세금을 뺀 금액 (국내는 증권사처럼 소득세 14%와 지방소득세 1.4%를 각각 10원 미만을 버리고 뗀다)
+// 세금을 뺀 금액. 국내는 증권사처럼 소득세 14%와 지방소득세 1.4%를 각각 10원 미만을 버리고 떼고, 소득세가 1,000원이 안 되면 떼지 않는다 (소액부징수)
 function netDividend(market, qty, per, free) {
   if (market === 'US') { const gross = Math.round(qty * per * 100); return Math.max(0, gross - (free ? 0 : Math.round(gross * 0.15))) / 100; }
   const gross = Math.floor(qty * per + 1e-6), tax = free ? 0 : Math.floor(gross * 0.014 + 1e-6) * 10;
-  return gross - tax - Math.floor(tax / 100) * 10;
+  return tax < 1000 ? gross : gross - tax - Math.floor(tax / 100) * 10;
 }
 // 세금을 떼기 전 금액. 직접 넣은 배당은 입금액에서 거꾸로 어림한다
 const grossOf = d => d.per ? Math.floor(d.qty * d.per * (d.fx || 1) + 1e-6) : Math.round(d.amount / (d.usd ? 0.85 : 0.846));
@@ -2043,22 +2056,55 @@ function taxDue() {
 // ── 배당과 거래 기록 잇기 ──
 const divKey = d => { const [ticker, market] = String(d.src || '').split('|')[0].split(':'); return market ? posKey(d.acct, ticker, market) : ''; };
 const divEx = d => d.src.split('|')[1];
-// 배당락일 전날에 가지고 있던 수량 → Map(종목 → heldAt의 값 + unsure).
+// 배당락일 전날에 가지고 있던 수량 → Map(종목 → heldAt의 값 + unsure, alt, fresh).
+//   alt = 배당락일로 적은 미국 거래가 다른 쪽 장의 것이었을 때의 수량 (여럿이면 가장 많을 때, 더 많을 수는 없으면 가장 적을 때), fresh = 그날 가지고 있었는지 알 수 없는 몫이 있음 (qty는 가장 많이 잡은 값)
+//   since = 여러 날을 잇달아 셀 때 unknownSince의 결과를 다시 쓰는 곳
 // 그 뒤에 직접 맞춘 수량은 맞춘 날에 바뀐 것으로 보고, 그날 앱에 적혀 있던 수량을 쓴다 (늦게 기록한 거래는 그 날짜대로 센다)
-function heldOn(ex) {
-  const end = dayBefore(ex), out = heldAt(0, usdkrw, end), sets = new Map(), diff = new Map();
-  const count = (t, qty) => diff.set(tradeKey(t), (diff.get(tradeKey(t)) || 0) + qty);
-  for (const e of journalLog) for (const t of (e.trades || [])) if (t.type === 'adjust' && e.date > end) {
-    sets.set(e.id + '/' + tradeKey(t), true);
-    if (hasSnap(t)) count(t, t.qty - t.prevQty);
+function heldOn(ex, since = new Map()) {
+  // 배당락일로 적은 미국 거래는 그날 새벽, 곧 전날 장의 것일 수 있다
+  const end = dayBefore(ex), dayOf = (e, t) => e.date === ex ? sessionDay(e, t) : tradeDay(e, t);
+  const out = heldAt(0, usdkrw, end, dayOf), sets = new Map(), diff = new Map(), more = new Map(), less = new Map(), lost = new Set();
+  const count = (t, qty, to = diff) => to.set(tradeKey(t), (to.get(tradeKey(t)) || 0) + qty);
+  for (const e of journalLog) for (const t of (e.trades || [])) {
+    if (t.type === 'adjust') {
+      if (!(dayOf(e, t) > end)) continue;
+      sets.set(e.id + '/' + tradeKey(t), true);
+      if (hasSnap(t)) count(t, t.qty - t.prevQty);
+    } else if (e.date === ex && vagueDay(e, t)) {
+      const by = (t.type === 'sell') === (dayOf(e, t) > end) ? -t.qty : t.qty;   // 다른 쪽 장의 거래였으면 달라지는 수량
+      count(t, by, by > 0 ? more : less);
+    }
   }
   // 맞춘 수량에 이미 들어 있다고 나중에 적은 거래는 제 날짜에 센다
   if (sets.size) for (const e of journalLog) for (const t of (e.trades || [])) if (t.noEffect === 'adjust' && sets.has(t.inAdj + '/' + tradeKey(t))) count(t, t.type === 'sell' ? t.qty : -t.qty);
   for (const [key, qty] of diff) {
     const x = out.get(key);
-    if (x && Math.abs(qty) > QTY_EPS) { x.unsure = true; x.qty = Math.max(0, cleanQty(x.qty - qty)); }
+    if (x && Math.abs(qty) > QTY_EPS) { x.unsure = true; x.raw = cleanQty(x.raw - qty); x.qty = Math.max(0, x.raw); }
+  }
+  for (const x of out.values()) if (x.lost) lost.add(stockId(x));
+  for (const x of out.values()) {
+    if (lost.has(stockId(x))) x.unsure = true;
+    const by = more.get(x.key) || less.get(x.key);
+    if (by) x.alt = Math.max(0, cleanQty(x.raw + by));
+    if (!(x.qty > 0 || x.alt > 0)) continue;
+    if (!since.has(x.key)) since.set(x.key, unknownSince(x.key));
+    x.fresh = since.get(x.key) > end;
   }
   return out;
+}
+// 기록 없이 직접 넣은 수량에 언제 산 것인지 모르는 몫이 있으면, 그것이 앱에 들어 있던 것이 확실한 첫날 (없으면 '').
+// 그보다 앞선 날에는 가지고 있었는지 알 수 없다
+function unknownSince(key) {
+  const typed = typedUntil(key);
+  if (!typed) return '';
+  const chain = chainFor(key, journalLog), card = holdingsOf(key)[0];
+  // '이미 들어 있는 거래'로 적은 것은 그 수량의 내역이라 산 날을 안다
+  if (!(chain.reduce((n, { t }) => n + (t.noEffect !== 'open' ? 0 : t.type === 'sell' ? t.qty : -t.qty), typed.qty) > QTY_EPS)) return '';
+  if (typed.known) return typed.date;
+  const made = card ? Number((String(card.id).match(/^r?(\d{13})/) || [])[1]) || 0 : 0;   // r = 다 팔았다가 되살린 카드
+  if (card && !made) return '';   // 만든 때를 알 수 없는 아주 옛 카드
+  const seen = [made, chain.length ? savedAt(chain[0].e, chain[0].t) : 0].filter(x => x > 1e12);
+  return seen.length ? localDay(new Date(Math.min(...seen))) : '9999';
 }
 // 같은 배당이 그 계좌에 한 건뿐인가. 계좌를 합치면 사람이 고치거나 뺀 것과 자동으로 넣은 것이 나란히 남을 수 있는데, 그때는 합친 수량으로 다시 세면 안 된다
 const loneDiv = d => ![...dividends, ...divOff].some(x => x !== d && x.src === d.src && (x.acct || '') === (d.acct || ''));
@@ -2067,6 +2113,9 @@ function moveDivAcct(hit, acct) {
   const moved = [...dividends, ...divOff].filter(hit);
   if (!moved.length) return;
   for (const d of moved) d.acct = acct;
+  // 세금을 떼지 않는 계좌로(에서) 바뀌었으면 앱이 계산한 금액(per가 있다)을 다시 계산한다
+  const taxed = moved.filter(d => d.per && !d.free !== !taxFree(acct));
+  if (taxed.length) changeDivs(() => { for (const d of taxed) (d.off ? setDivQty : recount)(d, d.qty); });
   for (const d of moved) {
     const same = d.auto && !d.off && dividends.find(x => x !== d && x.auto && x.src === d.src && (x.acct || '') === acct && x.date === d.date);
     if (!same) continue;
@@ -2080,10 +2129,24 @@ function moveDivAcct(hit, acct) {
   divOff = divOff.filter(d => d.off !== 'gone' || loneDiv(d));
   saveDividends();
 }
+// 앱이 넣은 배당의 수량(또는 세금을 떼는지)이 달라졌을 때 금액을 다시 계산한다
+function setDivQty(d, qty) {
+  const us = d.src.split('|')[0].endsWith(':US'), free = taxFree(d.acct), net = netDividend(us ? 'US' : 'KR', qty, d.per, free);
+  Object.assign(d, { qty, amount: Math.round(net * (us ? d.fx : 1)), ...(us && { usd: net }) });
+  if (free) d.free = true; else delete d.free;
+}
+// 다시 계산하고, 이미 알린 것이면 고쳤다고 알린다. 0이면 뺀다
+function recount(d, qty) {
+  if (d.news !== 'new' && d.was === undefined) d.was = d.off ? 0 : d.amount;
+  if (qty > 0) { setDivQty(d, qty); delete d.off; } else d.off = 'gone';
+  if (d.news === 'new') return;
+  d.news = 'fix';
+  if (d.was === (d.off ? 0 : d.amount) && !d.wasDate) { delete d.news; delete d.was; }   // 고쳤다가 도로 돌려놓았다
+}
 // 수량과 손익은 그대로 두는 변경(기준점 확정, 보관용 기록 삭제): 그 때문에 그날 수량이 달리 나오게 되는 배당은 지금 금액으로 두고, 앞으로도 기록을 따라가지 않게 한다
 function keepDivs(change) {
   const list = [...dividends, ...divOff].filter(d => d.auto);
-  const count = () => { const held = new Map(list.map(d => [divEx(d), null])); for (const ex of held.keys()) held.set(ex, heldOn(ex)); return list.map(d => (held.get(divEx(d)).get(divKey(d)) || { qty: 0 }).qty); };
+  const count = () => { const held = new Map(list.map(d => [divEx(d), null])), since = new Map(); for (const ex of held.keys()) held.set(ex, heldOn(ex, since)); return list.map(d => (held.get(divEx(d)).get(divKey(d)) || { qty: 0 }).qty); };
   const was = count();
   change();
   const now = count(), hit = list.filter((d, i) => Math.abs(now[i] - was[i]) > QTY_EPS);
@@ -2092,30 +2155,29 @@ function keepDivs(change) {
 }
 // 거래 기록을 고쳤으면, 앱이 넣고 사람이 고치지 않은 배당을 그날 수량에 맞춰 고친다 (고친 것은 첫 화면에 알린다)
 const divKeys = new Set();
+// 배당을 세는 계좌: 지금 보유 종목이나 '손익 계좌'에 있는 이름
+const divOwners = (stocks = pf, accts = yearAccounts) => new Set([...stocks.map(s => s.acct || ''), ...accts.map(a => a.name || '')]);
 function followDivs(all) {
-  const keys = new Set(divKeys), mine = new Set([...pf.map(s => s.acct || ''), ...yearAccounts.map(a => a.name || '')]), held = new Map(), todo = [];
+  const keys = new Set(divKeys), mine = divOwners(), held = new Map(), since = new Map(), todo = [];
   divKeys.clear();
   const list = [...dividends, ...divOff.filter(d => d.off === 'gone')].filter(d => d.auto && (all || keys.has(divKey(d))) && mine.has(d.acct || ''));
   for (const d of list) {
     if (!loneDiv(d)) continue;
-    if (!held.has(divEx(d))) held.set(divEx(d), heldOn(divEx(d)));
-    const x = held.get(divEx(d)).get(divKey(d)), qty = x ? x.qty : 0;
-    if ((x && x.fresh) || Math.abs(qty - (d.off ? 0 : d.qty)) < QTY_EPS) continue;
-    todo.push([d, qty]);
+    if (!held.has(divEx(d))) held.set(divEx(d), heldOn(divEx(d), since));
+    const x = held.get(divEx(d)).get(divKey(d)), now = d.off ? 0 : d.qty;
+    // 언제 산 것인지 모르는 몫이 있으면 x.qty는 가장 많이 잡은 값이다 → 그보다 많이 넣은 것만 줄인다
+    const qty = !x ? 0 : x.fresh ? Math.min(d.qty, x.qty) : x.qty;
+    if (Math.abs(qty - now) > QTY_EPS || d.alt !== (x && x.alt)) todo.push([d, qty, x && x.alt]);
   }
   if (!todo.length) return;
   const u = undoInfo(), sealed = u && u.mark === dataMark(), note = takeYearNote();
   changeDivs(() => {
-    for (const [d, qty] of todo) {
-      if (d.news !== 'new' && d.was === undefined) d.was = d.off ? 0 : d.amount;
-      if (qty > 0) {
-        const us = d.src.split('|')[0].endsWith(':US'), net = netDividend(us ? 'US' : 'KR', qty, d.per, taxFree(d.acct));
-        Object.assign(d, { qty, amount: Math.round(net * (us ? d.fx : 1)), ...(us && { usd: net }) });
-        delete d.off;
-      } else d.off = 'gone';
-      if (d.news === 'new') continue;
-      d.news = 'fix';
-      if (d.was === (d.off ? 0 : d.amount) && !d.wasDate) { delete d.news; delete d.was; }   // 고쳤다가 도로 돌려놓았다
+    for (const [d, qty, alt] of todo) {
+      const had = d.alt;
+      recount(d, qty);
+      if (alt === undefined) { delete d.alt; continue; }
+      d.alt = alt;
+      if (alt !== had && !d.news) Object.assign(d, { news: 'fix', was: d.off ? 0 : d.amount });   // 금액은 그대로지만 확실하지 않게 되었다
     }
     splitDivs([...dividends, ...divOff].filter(d => !(d.off === 'gone' && d.news === 'new')));   // 아직 알리지 않은 것이면 없던 일로 한다
   });
@@ -2148,8 +2210,9 @@ const autoFlow = () => { const Y = yearHistory[yearHistory.length - 1]; return Y
 // 새해에 직접 맞춘 수량('수량 맞춤')은 그 전부터 틀렸던 것을 바로잡은 것으로 본다.
 // 보유보다 많이 팔았다고 적힌 몫은 실제로 있던 주식이 아니므로 넣지 않는다 (빠진 매수를 나중에 기록하면 그때 들어온다).
 // 수량이 0인데 원가만 남은 것 = 새해에 더 산 뒤에 지난해 매도를 늦게 기록해, 새해 매수까지 섞인 평단으로 팔린 차이.
-// fresh = 새해에 '종목 추가'로 넣은 종목 (연말에는 없던 것으로 본다), past = 그해까지의 거래 (달라졌는지 비교하는 용도)
-function heldAt(year, fx, end = yearEnd(year)) {
+// fresh = 새해에 '종목 추가'로 넣은 종목 (연말에는 없던 것으로 본다), past = 그해까지의 거래 (달라졌는지 비교하는 용도),
+// lost = 지금 없는 계좌 이름으로 남은 기록, raw = 0 아래도 자르지 않은 수량
+function heldAt(year, fx, end = yearEnd(year), dayOf = tradeDay) {
   const out = new Map(), mine = new Set([...pf.map(s => s.acct || ''), ...yearAccounts.map(a => a.name || '')]);
   const at = t => {
     const key = tradeKey(t);
@@ -2169,9 +2232,9 @@ function heldAt(year, fx, end = yearEnd(year)) {
     if (!t.ticker) continue;
     const x = at(t);
     if (t.type === 'sell' && hasSnap(t) && t.prevQty < t.qty - QTY_EPS) x.lack = true;
-    const day = tradeDay(e, t);
+    const day = dayOf(e, t);
     if (day <= end) { x.past.push([day, t.type, t.qty, t.price, t.avgFx || 0, t.realized || 0].join('|')); continue; }
-    if (!mine.has(x.acct)) continue;
+    if (!mine.has(x.acct)) { if (!t.okGone) x.lost = true; continue; }
     if (t.type === 'adjust') x.set = true;
     else if (t.type === 'sell') { x.qty += t.qty; x.cost += soldCost(t, x); x.sells++; }
     else { x.qty -= t.qty; x.cost -= amount(t, x); }
@@ -2181,16 +2244,17 @@ function heldAt(year, fx, end = yearEnd(year)) {
       if (!(k.need > QTY_EPS)) continue;
       // 모자란 매도는 실제로 있던 주식(known)만큼만 판 것으로 친다. 그해의 매도면 모자란 정도가 달라졌는지 비교할 수 있게 적어 둔다
       const cost = k.known.avg * k.known.qty * (x.market === 'US' ? k.known.fx || x.fx || fx : 1);
-      if (tradeDay(k, k.t) <= end) { x.past.push(['모자람', tradeDay(k, k.t), k.t.price, cleanQty(k.need), Math.round(cost)].join('|')); continue; }
+      if (dayOf(k, k.t) <= end) { x.past.push(['모자람', dayOf(k, k.t), k.t.price, cleanQty(k.need), Math.round(cost)].join('|')); continue; }
       x.qty -= k.need;
       x.cost -= soldCost(k.t, x) - cost;
     }
     const below = x.qty < -QTY_EPS;
-    x.qty = Math.max(0, cleanQty(x.qty));
+    x.raw = cleanQty(x.qty);
+    x.qty = Math.max(0, x.raw);
     // 직접 맞춘 수량이 있으면 원가가 이어지지 않으므로 남는 차이를 두지 않는다
     if (x.set || below) x.cost = x.qty > 0 ? Math.max(0, x.cost) : 0;
     else if (!x.qty && Math.abs(x.cost) <= x.sells + 1) x.cost = 0;
-    const typed = x.qty > 0 && !x.past.length ? typedUntil(x.key) : null;
+    const typed = year && x.qty > 0 && !x.past.length ? typedUntil(x.key) : null;
     x.fresh = !!(typed && typed.known && typed.date > end);
     x.past = x.past.sort().join('\n');
   }
@@ -3294,9 +3358,7 @@ function closeInvestorFlowDetail() { document.getElementById('investor-flow-moda
 // 시세 항목(px)에는 등락 기준 두 가지가 늘 함께 들어 있다: prevClose·day(그 장의 날짜)와 midnight·today(그 0시의 날짜)
 let lastQuotes = {};   // 'KR:005930' → 마지막으로 받은 시세 (며칠 안에 다 판 종목도 들어 있다)
 const manualPx = s => ({ priceKrw: s.manualPrice, priceLocal: s.manualPrice, prevClose: s.manualPrice, midnight: s.manualPrice, name: s.name });
-// 최근 열흘의 매수·매도 (계좌+종목별). session = 그 거래가 들어 있는 장의 날짜.
-// 미국은 새벽에 산 것을 한국 날짜로 적으면 하루 뒤가 된다. 저장할 때 그 날짜의 장이 아직 열리지 않았으면(현지 새벽 4시 전) 앞 장의 거래다
-const nyDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
+// 최근 열흘의 매수·매도 (계좌+종목별). session = 그 거래가 들어 있는 장의 날짜
 function recentTrades() {
   const from = kstDay(Date.now() - 10 * 864e5), map = new Map();
   for (const e of journalLog) {
@@ -3305,8 +3367,7 @@ function recentTrades() {
       if (t.type !== 'buy' && t.type !== 'sell') continue;
       const key = tradeKey(t);
       if (!map.has(key)) map.set(key, []);
-      const made = Number(t.seq || e.id), opened = t.market === 'US' && made > 0 && made < 1e14 ? nyDate.format(made - 4 * 3600e3) : e.date;
-      map.get(key).push({ ...t, date: e.date, session: opened < e.date ? opened : e.date, market: t.market || 'KR', ticker: canonTicker(t.ticker, t.market) });
+      map.get(key).push({ ...t, date: e.date, session: onEve(e, t) ? dayBefore(e.date) : e.date, market: t.market || 'KR', ticker: canonTicker(t.ticker, t.market) });
     }
   }
   return map;
@@ -4353,9 +4414,9 @@ async function saveDividend() {
   const had = dividends.find(d => d.id === v.edit);
   takeYearNote();
   changeDivs(() => {
-    const d = { id: had ? had.id : newDivId(), date, acct: f.acct, amount, ...(memo && { memo }), ...(f.usd && { usd: n, fx }), ...(had && had.src && { src: had.src }), ...(had && had.per && had.amount === amount && { qty: had.qty, per: had.per }) };
+    const d = { id: had ? had.id : newDivId(), date, acct: f.acct, amount, ...(memo && { memo }), ...(f.usd && { usd: n, fx }), ...(had && had.src && !had.link && { src: had.src }), ...(had && had.not && { not: had.not }), ...(had && had.per && had.amount === amount && { qty: had.qty, per: had.per }) };   // (앱이 이어 준 것은 고치면 풀고, 다음에 확인할 때 다시 맞춰 본다)
     // 계좌를 바꾼 것이면 원래 계좌에 다시 자동으로 넣지 않도록 '뺀 배당'으로 남긴다
-    if (had && had.src && (had.acct || '') !== f.acct && loneDiv(had)) divOff.push(offDiv({ ...had, id: newDivId() }));
+    if (had && had.src && !had.link && (had.acct || '') !== f.acct && loneDiv(had)) divOff.push(offDiv({ ...had, id: newDivId() }));
     dividends = had ? dividends.map(x => x === had ? d : x) : [...dividends, d];
   });
   Object.assign(v, { year: yearOf(date), edit: '', form: blankDiv(yearOf(date), { date, acct: f.acct, usd: f.usd }) });
@@ -4365,10 +4426,10 @@ let divSeq = 0;
 const newDivId = () => String(Date.now()) + String(divSeq = (divSeq + 1) % 1000).padStart(3, '0');
 async function deleteDividend() {
   const v = dv, d = dividends.find(x => x.id === v.edit);
-  if (!d || !await confirmFresh(`${[shortDate(d.date), d.memo, d.acct].filter(Boolean).join(' ')} 배당금 ${fmt(d.amount)}원을 지울까요?\n${yearOf(d.date)}년 손익에서도 그만큼 빠집니다.${d.src ? ' 자동으로 다시 넣지 않습니다.' : ''}`) || dv !== v) return;
+  if (!d || !await confirmFresh(`${[shortDate(d.date), d.memo, d.acct].filter(Boolean).join(' ')} 배당금 ${fmt(d.amount)}원을 지울까요?\n${yearOf(d.date)}년 손익에서도 그만큼 빠집니다.${d.link ? ' 공시에 나온 같은 배당이 있으면 다음에 확인할 때 자동으로 들어옵니다.' : d.src ? ' 자동으로 다시 넣지 않습니다.' : ''}`) || dv !== v) return;
   takeYearNote();
   // 공시에서 찾은 배당이면 다시 넣지 않도록 '뺀 배당'으로 남긴다
-  changeDivs(() => splitDivs(d.src ? [...dividends, ...divOff].map(x => x.id === d.id ? offDiv(x) : x) : [...dividends, ...divOff].filter(x => x.id !== d.id)));
+  changeDivs(() => splitDivs(d.src && !d.link ? [...dividends, ...divOff].map(x => x.id === d.id ? offDiv(x) : x) : [...dividends, ...divOff].filter(x => x.id !== d.id)));
   Object.assign(v, { edit: '', form: blankDiv(v.year) });
   afterDivs([`${shortDate(d.date)} ${d.memo || ''} ${fmt(d.amount)}원을 지웠습니다`.replace(/ +/g, ' ')]);
 }
@@ -4424,18 +4485,21 @@ async function loadDividends(names, from, to) {
   return { events, fxOn, miss: keys.filter(k => lack(k) || (!kis[k] && !(yahoo[k] || {}).list)) };
 }
 // 직접 넣은 배당 d와 찾은 배당 x가 같은 것으로 보이면 가까운 정도(작을수록 가깝다), 아니면 null
-function divLike(d, x, names, days = 45) {
+function divLike(d, x, names, days = 45, sure) {
   const gap = Math.abs(dayGap(d.date, x.date)), memo = normName(d.memo), name = normName(x.memo), off = Math.abs(d.amount - x.amount) / x.amount;
   if (gap > days || (d.acct && d.acct !== x.acct)) return null;
   if (memo && (memo === name || memo === normName(x.src.split(':')[0]))) return gap;
+  if (d.not === x.src.split('|')[0]) return null;   // 그 종목의 배당이 아니라고 했다
   if (memo && name && (memo.includes(name) || name.includes(memo)) && off <= 0.2) return 100 + gap;
   if (memo && [...names.values()].some(n => memo.includes(normName(n)))) return null;   // 다른 종목의 배당이다
+  // 이름으로 알 수 없는 것을 묻지 않고 이을 때(sure)는 금액이 거의 같고(달러는 환율 차이만큼) 날짜도 맞아야 한다
+  if (sure && (gap > (x.guess ? 45 : 7) || Math.abs(d.amount - x.amount) > (x.usd ? x.amount * 0.02 : Math.max(20, x.amount * 0.001)))) return null;
   return off <= 0.03 ? 200 + gap : null;
 }
 const sameDiv = (d, x) => !!d.src && (d.acct || '') === (x.acct || '') && d.src.split('|')[0] === x.src.split('|')[0] && Math.abs(dayGap(divEx(d), divEx(x))) <= 4;
 // 찾은 배당(events)을 장부와 맞춘다. 새로 넣은 건수를 돌려준다
 function bookDividends({ events, fxOn, miss }, names, years) {
-  const today = kstDay(), held = new Map(), list = [], jumps = new Map();
+  const today = kstDay(), held = new Map(), since = new Map(), list = [], jumps = new Map();
   // 거래가 아닌데 수량이 바뀐 적이 있으면(옛 앱의 오류, 기록 없이 고친 수량, 지운 보관용 기록) 그 전의 수량은 확실하지 않다 → 마지막으로 그런 날
   const jumpOf = key => {
     if (jumps.has(key)) return jumps.get(key);
@@ -4447,37 +4511,40 @@ function bookDividends({ events, fxOn, miss }, names, years) {
   const ids = new Set(journalLog.map(e => e.id)), cut = journalBaseline && (journalBaseline.entryIds || []).some(id => !ids.has(id)) ? journalBaseline.date : '';
   for (const ev of events) {
     if (!years.includes(yearOf(ev.date)) || ev.date > today || ev.ex > today) continue;
-    if (!held.has(ev.ex)) held.set(ev.ex, [...heldOn(ev.ex).values()]);
+    if (!held.has(ev.ex)) held.set(ev.ex, [...heldOn(ev.ex, since).values()]);
     for (const x of held.get(ev.ex)) {
-      if (!(x.qty > 0) || stockId(x) !== ev.key) continue;
-      const us = x.market === 'US', net = netDividend(x.market, x.qty, ev.per, taxFree(x.acct)), fx = us ? fxOn(ev.date) : 1, amount = Math.round(net * fx);
+      const qty = x.qty > 0 ? x.qty : x.alt || 0;
+      if (!(qty > 0) || stockId(x) !== ev.key) continue;
+      const us = x.market === 'US', free = taxFree(x.acct), net = netDividend(x.market, qty, ev.per, free), fx = us ? fxOn(ev.date) : 1, amount = Math.round(net * fx);
       if (!(amount > 0)) continue;
       const s = holdingsOf(x.key)[0], price = s && px[s.id] ? px[s.id].priceLocal : 0;
-      const why = x.fresh ? 'old' : price > 0 && ev.per > price * 0.3 ? 'big' : '';
-      list.push({ date: ev.date, acct: x.acct, amount, memo: names.get(ev.key), ...(us && { usd: net, fx }), src: ev.key + '|' + ev.ex, qty: x.qty, per: ev.per, ...(ev.guess && { guess: true }), ...((x.unsure || jumpOf(x.key) >= ev.ex || cut >= ev.ex) && { unsure: true }), ...(why && { why }) });
+      const why = x.fresh ? 'old' : !(x.qty > 0) ? 'near' : price > 0 && ev.per > price * 0.3 ? 'big' : '';
+      list.push({ date: ev.date, acct: x.acct, amount, memo: names.get(ev.key), ...(us && { usd: net, fx }), src: ev.key + '|' + ev.ex, qty, per: ev.per, ...(free && { free }), ...(ev.guess && { guess: true }), ...(x.qty > 0 && x.alt !== undefined && { alt: x.alt }), ...((x.unsure || jumpOf(x.key) >= ev.ex || cut >= ev.ex) && { unsure: true }), ...(why && { why }) });
     }
   }
   const all = [...dividends, ...divOff], add = list.filter(x => !all.some(d => sameDiv(d, x))), links = new Map();
   // 직접 넣어 둔 배당과 같은 것이면 그것에 이어 두고 새로 넣지 않는다 (한 건은 한 건하고만)
-  const pairs = dividends.filter(d => !d.src).flatMap(d => add.map(x => ({ d, x, far: divLike(d, x, names) }))).filter(p => p.far !== null).sort((a, b) => a.far - b.far);
+  const pairs = dividends.filter(d => !d.src).flatMap(d => add.map(x => ({ d, x, far: divLike(d, x, names, 45, true) }))).filter(p => p.far !== null).sort((a, b) => a.far - b.far);
   for (const { d, x } of pairs) if (!links.has(d) && ![...links.values()].includes(x)) links.set(d, x);
   const linked = new Set(links.values()), fresh = add.filter(x => !linked.has(x)).map(({ why, ...x }) => ({ id: newDivId(), ...x, ...(why ? { off: 'ask', why, news: 'ask' } : { auto: true, news: 'new' }) }));
   // 확인을 기다리던 것: 그 사이 거래 기록을 채워 알 수 있게 된 것은 넣고, 그날 가지고 있지 않은 것으로 밝혀진 것은 없앤다
   const known = [], gone = [];
   for (const d of divOff.filter(d => d.off === 'ask' && years.includes(yearOf(d.date)) && !miss.includes(d.src.split('|')[0]))) {
     const x = list.find(x => sameDiv(d, x));
-    if (!x) gone.push(d); else if (!loneDiv(d)) continue; else if (!x.why) known.push([d, x]); else if (x.qty !== d.qty) known.push([d, { ...x, off: 'ask' }]);
+    if (!x) gone.push(d); else if (!loneDiv(d)) continue; else if (!x.why) known.push([d, x]); else if (x.qty !== d.qty || x.amount !== d.amount || x.why !== d.why) known.push([d, { ...x, off: 'ask' }]);
   }
   // 어림한 날에 넣어 둔 것의 입금일이 공시로 확인되면 그날로 고친다
-  const dated = dividends.filter(d => d.auto && d.guess && loneDiv(d)).map(d => [d, list.find(x => !x.guess && !x.why && sameDiv(d, x))]).filter(([, x]) => x);
+  const dated = dividends.filter(d => d.auto && d.guess && loneDiv(d)).map(d => [d, list.find(x => !x.guess && sameDiv(d, x))]).filter(([, x]) => x);
   if (!fresh.length && !links.size && !known.length && !gone.length && !dated.length) return 0;
   changeDivs(() => {
     for (const [d, x] of dated) {
       if (d.news !== 'new') Object.assign(d, { news: 'fix', was: d.was ?? d.amount, wasDate: d.wasDate || d.date });
+      const { why, qty, amount, usd, ...more } = x;
       delete d.guess;
-      Object.assign(d, x);
+      Object.assign(d, more);
+      setDivQty(d, why ? d.qty : qty);   // 그때 있었는지 이제는 모르는 것이면 넣어 둔 수량을 그대로 둔다
     }
-    for (const [d, x] of links) Object.assign(d, { src: x.src, ...(!d.memo && { name: x.memo }) });
+    for (const [d, x] of links) Object.assign(d, { src: x.src, link: true, ...(normName(d.memo) !== normName(x.memo) && { name: x.memo }) });
     for (const [d, x] of known) {
       if (!x.off) { delete d.off; delete d.why; Object.assign(d, { auto: true, news: 'new' }); }
       Object.assign(d, x);
@@ -4498,22 +4565,23 @@ const markDivs = miss => { try { localStorage.setItem('div_checked', JSON.string
 function checkDividends(year) {
   if (divJob) return divJob;
   const run = async () => {
-    const today = kstDay(), last = yearHistory[yearHistory.length - 1], years = year ? [year] : [], names = new Map();
+    const today = kstDay(), last = yearHistory[yearHistory.length - 1], open = [], names = new Map();
     // 지금 손익을 세는 해부터 오늘까지. 정산한 해의 배당을 늦게 찾으면 그 해의 결과에 더한다 (정산하지 않고 넘긴 해는 금액을 직접 맞춘 것이라 넣지 않는다)
-    if (!year) for (let y = last && !last.skipped ? last.year : openYear(); y <= yearOf(today); y++) years.push(y);
+    for (let y = last && !last.skipped ? last.year : openYear(); y <= yearOf(today); y++) open.push(y);
+    const years = year ? [year] : open, mark = miss => { if (open.every(y => years.includes(y))) markDivs(miss); };   // 한 해만 본 것은 하루 한 번 확인으로 치지 않는다
     const from = `${years[0] - 1}-10-01`, add = x => { if (x.ticker && (x.market === 'KR' || x.market === 'US')) names.set(stockId(x), x.name || x.ticker); };
     for (const e of journalLog) if (e.date >= from) for (const t of (e.trades || [])) add(t);
     for (const s of pf) add(s);
     divTried = Date.now();
     if (!names.size) return 0;
-    markDivs([...names.values()]);   // 중간에 멈추면 한 시간 뒤에 다시 한다
+    mark([...names.values()]);   // 중간에 멈추면 한 시간 뒤에 다시 한다
     const got = await loadDividends(names, from, [today, yearEnd(years[years.length - 1])].sort()[0]);
     pullFromStorage();
     for (const d of dividends) if (d.auto && years.includes(yearOf(d.date))) divKeys.add(divKey(d));
     followDivs();
     const n = bookDividends(got, names, years);
     takeYearNote();
-    markDivs(got.miss.map(k => names.get(k)));
+    mark(got.miss.map(k => names.get(k)));
     return got.miss.length === names.size ? null : n;
   };
   // 창을 둘 열어 두어도 한 창에서만 넣는다
@@ -4532,10 +4600,12 @@ function checkDividends(year) {
 // ── 배당 공지 ──
 const divNews = kind => [...dividends, ...divOff].filter(d => kind ? d.news === kind : d.news);
 const divAsk = () => divOff.filter(d => d.off === 'ask');
+const onlyDoubt = d => !d.off && !d.wasDate && d.was === d.amount;   // 고친 것은 없고 수량만 확인하면 되는 것
 function divBanner() {
-  const add = divNews('new'), fix = divNews('fix'), ask = divNews('ask'), over = taxDue(), lines = [];
+  const add = divNews('new'), fix = divNews('fix').filter(d => !onlyDoubt(d)), see = divNews('fix').filter(onlyDoubt), ask = divNews('ask'), over = taxDue(), lines = [];
   if (add.length) lines.push(`${add.length === 1 ? esc(add[0].memo) + ' ' : ''}배당금 ${add.length > 1 ? add.length + '건, ' : ''}${fmt(divTotal(add))}원을 넣었습니다`);
-  if (fix.length) lines.push(`${fix.some(d => d.wasDate) ? '' : '거래 기록이 바뀌어 '}배당금 ${fix.length}건을 고쳤습니다`);
+  if (fix.length) lines.push(`${fix.some(d => d.wasDate) ? '' : '기록이 바뀌어 '}배당금 ${fix.length}건을 고쳤습니다`);
+  if (see.length) lines.push(`수량을 확인할 배당 ${see.length}건`);
   if (ask.length) lines.push(`받았는지 확인이 필요한 배당 ${ask.length}건`);
   const years = divNews().map(d => yearOf(d.date)), now = yearOf(kstDay()), show = years.includes(now) ? now : Math.max(...years);
   return (over ? `<button class="check-banner" style="margin:0 0 8px" onclick="openDividends(${over})">🧾 ${taxKey(over).length > 4 ? `5월은 종합소득세 신고 기간입니다. ${over}년 배당금이 세전 ${manWon(divGross(over))}으로 기준(2,000만 원)을 넘었습니다` : `${over}년 배당금이 세전 ${manWon(divGross(over))}으로 금융소득종합과세 기준(2,000만 원)을 넘었습니다`} — 눌러서 확인</button>` : '')
@@ -4549,17 +4619,20 @@ function seenDivs(ids) {
   for (const d of list) { delete d.news; delete d.was; delete d.wasDate; delete d.unsure; }
   saveDividends();
 }
-const divLine = (d, more, right) => `<div class="q-past"><span>${dv && yearOf(d.date) !== dv.year ? d.date.slice(2).replace(/-/g, '/') : shortDate(d.date)}${d.guess ? '(추정)' : ''} ${esc(d.memo || '배당금')}<br><span class="yr-sub">${[esc(d.acct || '계좌 미지정'), d.per ? `${fmtQty(d.qty)} × ${d.usd ? `$${fmtNum(d.per)}` : `${fmtNum(d.per)}원`}` : d.usd ? `$${fmtNum(d.usd)}` : '', d.usd ? `환율 ${fmtNum(d.fx)}원` : '', d.name && !d.memo ? `${esc(d.name)} 배당으로 봄` : '', d.auto && !d.news ? '자동' : ''].filter(Boolean).join(' · ')}${more ? `<br>${more}` : ''}</span></span><span style="text-align:right;white-space:nowrap;color:var(--text)">${right}</span></div>`;
+const divLine = (d, more, right) => `<div class="q-past"><span>${dv && yearOf(d.date) !== dv.year ? d.date.slice(2).replace(/-/g, '/') : shortDate(d.date)}${d.guess ? '(추정)' : ''} ${esc(d.memo || '배당금')}<br><span class="yr-sub">${[esc(d.acct || '계좌 미지정'), d.per ? `${fmtQty(d.qty)} × ${d.usd ? `$${fmtNum(d.per)}` : `${fmtNum(d.per)}원`}` : d.usd ? `$${fmtNum(d.usd)}` : '', d.usd ? `환율 ${fmtNum(d.fx)}원` : '', d.name ? `${esc(d.name)} 배당으로 봄 ${divTap('아님', 'untieDiv', d)}` : '', d.auto && !d.news ? '자동' : ''].filter(Boolean).join(' · ')}${more ? `<br>${more}` : ''}</span></span><span style="text-align:right;white-space:nowrap;color:var(--text)">${right}</span></div>`;
 const divTap = (label, call, d) => `<button class="yr-tap" onclick="${call}('${esc(d.id)}')">${label}</button>`;
 const gold = text => `<span style="color:var(--gold)">${text}</span>`;
+// 그날 수량이 확실하지 않으면 그 까닭
+const divDoubt = d => d.alt !== undefined ? gold(`배당락일(${shortDate(divEx(d))})로 적은 거래가 있어 ${d.alt > 0 ? fmtQty(d.alt) + '로 받았을' : '받지 않았을'} 수도 있습니다. 입금액을 확인해 주세요`)
+  : d.unsure ? gold('기록만으로는 그날 수량이 확실하지 않습니다. 수량이 맞는지 봐 주세요') : '';
 // 새로 넣거나 고친 것
 function newsHtml() {
   const add = divNews('new').sort(byDivDate), fix = divNews('fix'), old = [...new Set([...add, ...fix].flatMap(d => [d.date, d.wasDate || d.date]).map(bookOf).filter(Y => Y && !Y.skipped).map(Y => Y.year))];
   if (!add.length && !fix.length) return '';
-  const rows = add.map(d => divLine(d, d.unsure ? gold('그 뒤에 거래가 아닌데 수량이 바뀐 적이 있습니다. 수량이 맞는지 봐 주세요') : '', `${fmt(d.amount)}원 &nbsp;${divTap('수정', 'editDividend', d)} &nbsp;${divTap('빼기', 'dropDiv', d)}`));
+  const rows = add.map(d => divLine(d, divDoubt(d), `${fmt(d.amount)}원 &nbsp;${divTap('수정', 'editDividend', d)} &nbsp;${divTap('빼기', 'dropDiv', d)}`));
   const first = add.length && !dividends.some(d => d.auto && d.news !== 'new');
   return `<div class="notice" id="div-news">${add.length ? `<b>새로 넣은 배당 ${add.length}건 · ${fmt(divTotal(add))}원</b><div style="margin-bottom:8px">세금을 뺀 금액입니다. 실제 입금액과 다르면 '수정'을, 받지 않은 것이면 '빼기'를 눌러 주세요.${first ? ` ${gold("'손익 계좌'의 금년 실현 수익금에 배당을 이미 더해 두셨다면 두 번 계산되니, 그런 배당은 빼 주세요.")}` : ''}</div>${rows.slice(0, 6).join('')}${rows.length > 6 ? `<details class="check-fold"><summary>나머지 ${rows.length - 6}건 보기</summary>${rows.slice(6).join('')}</details>` : ''}` : ''}
-    ${fix.length ? `<b>고친 배당 ${fix.length}건</b>${fix.map(d => divLine(d, [d.off ? '거래 기록이 바뀌어 그날 가지고 있지 않은 것이 되어 뺐습니다' : d.was !== d.amount && !d.wasDate ? '거래 기록이 바뀌어 수량을 다시 셌습니다' : '', d.wasDate ? `입금일이 공시에 나와 ${shortDate(d.wasDate)}에서 옮겼습니다` : ''].filter(Boolean).join('<br>'), `${d.was === d.amount && !d.off ? '' : `${fmt(d.was || 0)}원 → `}${d.off ? '뺌' : fmt(d.amount) + '원'} &nbsp;${d.off ? divTap('다시 넣기', 'takeDiv', d) : divTap('수정', 'editDividend', d)}`)).join('')}` : ''}
+    ${fix.length ? `<b>${fix.every(onlyDoubt) ? '수량을 확인할' : '고친'} 배당 ${fix.length}건</b>${fix.map(d => divLine(d, [d.off ? '거래 기록이 바뀌어 그날 가지고 있지 않은 것이 되어 뺐습니다' : d.was !== d.amount && !d.wasDate ? '거래 기록이나 계좌가 바뀌어 다시 계산했습니다' : '', d.wasDate ? `입금일이 공시에 나와 ${shortDate(d.wasDate)}에서 옮겼습니다` : '', d.alt === undefined ? '' : divDoubt(d)].filter(Boolean).join('<br>'), `${d.was === d.amount && !d.off ? '' : `${fmt(d.was || 0)}원 → `}${d.off ? '뺌' : fmt(d.amount) + '원'} &nbsp;${d.off ? divTap('다시 넣기', 'takeDiv', d) : divTap('수정', 'editDividend', d)}`)).join('')}` : ''}
     ${old.length ? `<div>정산해 둔 ${old.join(', ')}년 결과에도 반영했습니다.</div>` : ''}
     <div class="check-btns"><button class="main" onclick="okNews()">확인했습니다</button>${add.length > 1 ? `<button onclick="dropNews()">새로 넣은 ${add.length}건 모두 빼기</button>` : ''}</div></div>`;
 }
@@ -4572,8 +4645,8 @@ async function dropNews() {
   changeDivs(() => splitDivs([...dividends, ...divOff].map(d => ids.has(d.id) ? offDiv(d) : d)));
   afterDivs([`배당금 ${list.length}건을 뺐습니다. 아래 '뺀 배당'에서 다시 넣을 수 있습니다`]);
 }
-const offDiv = ({ auto, news, was, wasDate, why, ...d }) => ({ ...d, off: 'no' });
-const onDiv = ({ auto, news, was, wasDate, why, off, unsure, ...d }) => d;
+const offDiv = ({ auto, news, was, wasDate, why, unsure, alt, ...d }) => ({ ...d, off: 'no' });
+const onDiv = ({ auto, news, was, wasDate, why, off, unsure, alt, ...d }) => d;
 // 한 건을 빼거나(다시 찾아도 넣지 않는다), 확인을 기다리던 것·뺀 것을 넣는다
 function swapDiv(id, to, say) {
   pullFromStorage();
@@ -4585,14 +4658,19 @@ function swapDiv(id, to, say) {
 }
 const dropDiv = id => swapDiv(id, offDiv, "뺐습니다. 아래 '뺀 배당'에서 다시 넣을 수 있습니다");
 const takeDiv = id => swapDiv(id, onDiv, '넣었습니다');
+// 앱이 이어 둔 것이 다른 배당이라고 알려 주면 풀고, 이어졌던 종목의 배당은 따로 찾아 넣는다
+function untieDiv(id) {
+  swapDiv(id, ({ src, link, name, ...d }) => ({ ...d, ...(src && { not: src.split('|')[0] }) }), '따로 두었습니다');
+  return recheckDivs();
+}
 // 받았는지 확인이 필요한 것
 function askHtml() {
   const list = divAsk().sort(byDivDate);
   if (!list.length) return '';
   const all = list.length > 1 ? `<div class="check-btns"><button onclick="answerDivs(true)">${list.length}건 모두 받았음</button><button onclick="answerDivs(false)">모두 안 받았음</button></div>` : '';
   return `<div class="check-title">받았는지 확인해 주세요 ${list.length}건</div>
-    <div class="check-help">${list.some(d => d.why === 'old') ? '앱에 종목을 넣은 날보다 앞선 배당이라 그때 가지고 있었는지 알 수 없습니다. ' : ''}넣기 전에는 손익에 세지 않습니다.</div>
-    ${list.map(d => divLine(d, d.why === 'big' ? gold('주당 배당금이 주가에 비해 너무 큽니다. 실제 입금액을 확인해 주세요') : '', `${fmt(d.amount)}원<br>${divTap('받았음', 'takeDiv', d)} &nbsp;${divTap('안 받았음', 'dropDiv', d)}`)).join('')}${all}`;
+    <div class="check-help">${list.some(d => d.why === 'old') ? '거래 기록 없이 직접 넣은 수량이라 그때도 가지고 있었는지 알 수 없습니다. ' : ''}넣기 전에는 손익에 세지 않습니다.</div>
+    ${list.map(d => divLine(d, d.why === 'big' ? gold('주당 배당금이 주가에 비해 너무 큽니다. 실제 입금액을 확인해 주세요') : d.why === 'near' ? gold(`배당락일(${shortDate(divEx(d))})로 적은 거래입니다. 그날 새벽(전날 밤 장)에 거래했으면 받는 배당입니다`) : '', `${fmt(d.amount)}원<br>${divTap('받았음', 'takeDiv', d)} &nbsp;${divTap('안 받았음', 'dropDiv', d)}`)).join('')}${all}`;
 }
 async function answerDivs(yes) {
   const v = dv, list = divAsk(), sum = fmt(divTotal(list));
@@ -6820,6 +6898,7 @@ async function renameAcct(oldName) {
   pullFromStorage();
   const name = (await promptFresh(`계좌명 변경: "${oldName || '미지정'}"`, oldName) || '').trim();
   if (!name || name === oldName) return;
+  takeYearNote();
   if (acctList().includes(name)) {
     alert(`'${name}' 계좌가 이미 있습니다.\n두 계좌를 합치려면 종목마다 '종목 편집'에서 계좌를 바꿔 주세요.`);
     return;
@@ -6832,11 +6911,14 @@ async function renameAcct(oldName) {
   save();
   saveYear();
   renameAcctInRecords(oldName, name);
+  const note = takeYearNote();
   // 예전에 같은 이름으로 남겨 둔 기록과 이어져 합계가 달라진 종목은 지금 수량을 '수량 맞춤'으로 남긴다
   const apart = runCheck().diff.filter(it => it.acct === name && !had.has(it.ticker));
   if (apart.length) recordAdjust(apart.map(it => adjustTrade(it, it.app)), `수량 맞춤: 계좌명 변경 (${apart.length}개 종목)`);
   syncYearAccounts();
   render();
+  note.push(...takeYearNote());
+  if (note.length) alert(note.join('\n'));
 }
 // 거래 기록과 기준점의 계좌명을 바꾼다 (수량·실현손익은 그대로)
 // 옛 이름으로 남은 기록을 지금 계좌에 잇는다 (보유 수량과 실현손익 합계는 그대로)
@@ -6846,7 +6928,11 @@ function linkRecords(from, to) {
     return { dest, join: joinOf(k, dest), typed: lastTyped(k, dest) };
   });
   renameAcctInRecords(from, to);
-  for (const { dest, typed } of joins) { keepTyped(dest, typed); divKeys.add(dest); }
+  for (const { dest, typed } of joins) {
+    // 이은 기록이 지금 수량으로 그대로 이어지면 처음부터 한 종목이다 → 카드를 만든 날을 수량을 넣은 날로 둔다
+    if (offBy(dest) === 2 || !(typedUntil(dest) || { known: true }).known) keepTyped(dest, typed);
+    divKeys.add(dest);
+  }
   save();
   // 두 계좌에서 따로 이어 오던 종목이면 합친 기록으로 다시 맞춘다
   for (const { dest, join } of joins) if (offBy(dest) === 2 && Math.abs(join.sum - heldState(dest).qty) < QTY_EPS) rejoin(join);
@@ -6873,6 +6959,7 @@ function renameAcctInRecords(from, to) {
     saveBaseline();
   }
   moveDivAcct(d => (d.acct || '') === from, to);
+  for (const d of [...dividends, ...divOff]) if ((d.acct || '') === to) divKeys.add(divKey(d));   // 같은 이름으로 남아 있던 기록과 이어지면 그날 수량이 달라질 수 있다
   const broker = brokerAccts();
   for (const k of Object.keys(broker)) if (broker[k] === from) broker[k] = to;
   localStorage.setItem('pf_broker_acct', JSON.stringify(broker));
@@ -7012,7 +7099,10 @@ function importData(e) {
     }
     const withDivs = Array.isArray(data.dividends), lostDivs = withDivs ? dividends.filter(d => !data.dividends.some(x => !x.off && (x.id === d.id || (d.src && sameDiv(d, x))))) : [];   // (다른 기기에서도 자동으로 넣은 같은 배당은 사라지는 것이 아니다)
     if (lostDivs.length) msg += `\n\n⚠️ 가져올 파일에 없는 배당금 ${lostDivs.length}건(${fmt(lostDivs.reduce((n, d) => n + d.amount, 0))}원)이 사라집니다.`;
-    else if (!withDivs && dividends.length) msg += `\n\n이 파일에는 배당금이 들어 있지 않아, 지금 넣어 둔 배당금 ${dividends.length}건은 그대로 둡니다.`;
+    // 파일에 배당이 없으면 지금 것을 둔다. 다만 파일에 없는 계좌의 것 가운데 공시에서 찾은 것은 그 계좌의 기록과 함께 빼고, 가져온 기록으로 다시 찾는다
+    const owners = divOwners(Array.isArray(data.portfolio) ? data.portfolio : pf, Array.isArray(data.yearAccounts) ? data.yearAccounts : yearAccounts);
+    const stays = d => owners.has(d.acct || '') || !d.src, left = dividends.filter(d => !stays(d)), leave = left.length;
+    if (!withDivs && dividends.length) msg += `\n\n이 파일에는 배당금이 들어 있지 않아, 지금 넣어 둔 배당금 ${dividends.length - leave}건은 그대로 둡니다.${leave ? ` 파일에 없는 계좌의 배당금 ${leave}건은 빼고 가져온 기록에 맞춰 다시 찾아 넣습니다.${left.some(d => !d.per) ? ' 직접 고친 금액은 다시 고쳐 주세요.' : ''}` : ''}`;
     if (!await confirmFresh(msg) || !await keepUndo('가져오기', true)) return;
     if (data.appKey) { appKey = data.appKey; localStorage.setItem('kis_key', appKey); document.getElementById('api-key').value = appKey; }
     if (data.appSecret) { appSecret = data.appSecret; localStorage.setItem('kis_secret', appSecret); document.getElementById('api-secret').value = appSecret; }
@@ -7021,7 +7111,9 @@ function importData(e) {
     if (data.silverPremium > 0) { silverPremium = data.silverPremium; localStorage.setItem('silver_premium', silverPremium.toString()); }
     // 지난해 정산 결과는 계좌 금액과 한 묶음 — 파일에 없으면(정산 전에 내보낸 백업) 이 기기의 정산도 남기지 않는다
     const settledHere = yearHistory, divsHere = dividends;
-    if (withDivs) { splitDivs(data.dividends); saveDividends(); moveDivs(divsHere); }
+    splitDivs(withDivs ? data.dividends : [...dividends, ...divOff].filter(stays));
+    saveDividends();
+    moveDivs(divsHere);
     if (Array.isArray(data.yearAccounts) || data.prevYearEndVal > 0) { yearHistory = Array.isArray(data.yearHistory) ? data.yearHistory : []; saveYears(); }
     if (Array.isArray(data.yearAccounts)) { yearAccounts = data.yearAccounts; saveYear(); }
     else if (data.prevYearEndVal > 0) { yearAccounts = [{ name: '계좌1', yearEndPnl: data.prevYearEndVal, realized: data.thisYearRealized || 0 }]; saveYear(); }
