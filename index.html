@@ -210,6 +210,7 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
 .acct-parts { display: grid; gap: 1px; font-family: var(--mono); font-size: 12px; font-weight: 600; letter-spacing: -0.03em; white-space: nowrap; }
 .acct-eval { font-size: 15px; color: var(--text); }
 .acct-parts span { font: 400 11px var(--sans); color: var(--text3); }
+.tax-line { display: flex; justify-content: space-between; gap: 8px; width: 100%; margin-top: 8px; padding: 8px 0 0; border: none; border-top: 1px dashed var(--border2); background: none; color: var(--text2); font: 400 11px var(--sans); cursor: pointer; }
 .ya-how { margin: 0 0 8px; font-size: 11px; line-height: 1.5; color: var(--text2); }
 input[data-ya]::placeholder { font-size: 11px; }
 /* 종목 줄: 이름·오늘 / 수량·평가금액 */
@@ -2059,6 +2060,35 @@ const grossOf = d => d.per ? Math.floor(d.qty * d.per * (d.fx || 1) + 1e-6) : Ma
 // 금융소득종합과세: 한 해의 이자와 배당(세전)이 이 금액을 넘으면 넘은 몫을 다른 소득과 합쳐 세금을 낸다. 앱은 배당만 안다
 const TAX_LINE = 20000000;
 const divGross = year => dividends.reduce((n, d) => n + (yearOf(d.date) === year && !taxFree(d.acct) ? grossOf(d) : 0), 0);
+// 종합소득세 기본세율 [구간이 시작하는 과세표준, 세율]
+const TAX_STEPS = [[0, 0.06], [14e6, 0.15], [50e6, 0.24], [88e6, 0.35], [150e6, 0.38], [300e6, 0.4], [500e6, 0.42], [1e9, 0.45]];
+const incomeTax = base => TAX_STEPS.reduce((n, [from, rate], i) => n + Math.max(0, Math.min(base, (TAX_STEPS[i + 1] || [Infinity])[0]) - from) * rate, 0);
+// 국내 펀드(ETF·리츠)의 분배금. 회사가 법인세를 낸 이익이 아니라서 배당세액공제가 없다. 종목 이름으로 알아본다
+const isFund = d => /^(KODEX|TIGER|KBSTAR|KINDEX|ARIRANG|HANARO|KOSEF|TIMEFOLIO|KOACT)|^(RISE|ACE|SOL|PLUS|TIME|WON|1Q|KTOP|KIWOOM|HK|BNK|ITF|KCGI|TREX|FOCUS|파워|마이티|히어로즈|에셋플러스|마이다스|아이엠에셋|더제이) |ETF|ETN|(^|[^메])리츠|맥쿼리인프라/i.test(d.memo || '');
+// 배당 말고 다른 소득(근로·사업 등)의 과세표준 { 2026: 50000000 }. 넣지 않은 해는 앞 해의 값을 이어서 쓴다 (하나도 없으면 null)
+const otherIncome = () => { try { return JSON.parse(localStorage.getItem('other_income')) || {}; } catch(e) { return {}; } };
+const saveOther = all => { try { localStorage.setItem('other_income', JSON.stringify(all)); } catch(e) {} };
+function otherOf(year) {
+  const all = otherIncome(), from = Object.keys(all).filter(y => y <= year).sort().pop();
+  return from ? all[from] : null;
+}
+// 배당금 때문에 5월에 더 낼 종합소득세(지방소득세 포함). 기준을 넘지 않은 해는 null, 다른 소득을 몰라 계산할 수 없으면 tax가 null
+//   세액 = ① (2,000만 원을 넘은 배당 + 배당가산액 + 다른 소득)의 기본세율 세액 + 2,000만 원의 14%  ② 배당의 14% + 다른 소득만의 세액 — 둘 중 큰 것
+//   여기서 배당세액공제와 외국납부세액공제, 받을 때 뗀 14%, 배당이 없어도 냈을 다른 소득의 세금을 뺀다 (소득세법 제56조, 제57조, 제62조)
+//   배당가산액 = 국내 회사 배당 중 2,000만 원을 넘은 몫의 10% (2027년에 받은 것부터 11%). 2,000만 원은 가산하지 않는 배당부터 채운다
+//   고배당기업 배당의 분리과세는 신고할 때 고르는 것이라 셈하지 않는다
+function divTax(year) {
+  const list = dividends.filter(d => yearOf(d.date) === year && !taxFree(d.acct)), sum = f => list.filter(f).reduce((n, d) => n + grossOf(d), 0);
+  const all = divGross(year), over = all - TAX_LINE, other = otherOf(year);
+  if (!(over > 0)) return null;
+  if (other === null) return { year, other, tax: null };
+  const abroad = sum(d => d.usd), add = Math.min(over, sum(d => !d.usd && !isFund(d))) * (year < 2027 ? 0.1 : 0.11);
+  const own = incomeTax(other), mixed = incomeTax(over + add + other) + TAX_LINE * 0.14, apart = all * 0.14 + own, due = Math.max(mixed, apart);
+  const paidAbroad = Math.min(abroad * 0.15, due * abroad / (all + other + (mixed > apart ? add : 0)));
+  return { year, other, tax: Math.max(0, Math.round((due - Math.min(add, due - apart) - paidAbroad - own - (all - abroad) * 0.14) * 1.1)) };
+}
+// 지금 금년 손익에 든 배당금의 해마다 (정산하기 전의 1월에는 지난해와 올해)
+const taxNow = () => { const start = bookStarts().pop(); return [...new Set(dividends.filter(d => d.date > start).map(d => yearOf(d.date)))].sort().map(divTax).filter(Boolean); };
 const taxSeen = () => { try { return JSON.parse(localStorage.getItem('div_tax_seen') || '[]'); } catch(e) { return []; } };
 const setTaxSeen = list => { try { localStorage.setItem('div_tax_seen', JSON.stringify(list)); } catch(e) {} };
 // 알려야 할 해 (없으면 0). 올해와, 신고가 끝나는 5월까지는 지난해도. 신고하는 달인 5월에는 한 번 더 알린다 ('2026-05')
@@ -2301,7 +2331,8 @@ function yearSum(Y) {
   const sum = (k, list = rows) => list.reduce((n, r) => n + (r[k] || 0), 0), auto = rows.filter(r => r.flowLog);
   const keep = rows.reduce((n, r) => n + Math.max(0, r.gain - r.div) * ((r.feeRate || 0) + (r.taxRate || 0)) / 100, 0);   // 배당금은 이미 세금을 뺀 금액
   const base = rows.reduce((n, r) => n + (r.flowLog ? r.start : r.base), 0) + (Y.flowAll !== undefined ? Y.flowAll : sum('flow', auto)) || sum('cost');
-  return { rows, gain: sum('gain'), base, realized: sum('realized'), div: sum('div'), moved: sum('pnl') - sum('prevPnl'), value: sum('value'), net: sum('gain') - keep };
+  const due = divTax(Y.year);
+  return { rows, gain: sum('gain'), base, realized: sum('realized'), div: sum('div'), moved: sum('pnl') - sum('prevPnl'), value: sum('value'), due, net: sum('gain') - keep - (due && due.tax || 0) };
 }
 // 계좌들의 투자금을 다시 구한다. flowAll = 거래 기록으로 계산하는 계좌들을 합쳐서 본 새로 넣은 돈
 function setFlows(Y, fx = Y.fx || usdkrw) {
@@ -2734,7 +2765,7 @@ function renderSettle() {
   // 합계
   const was = v.mode === 'redo' ? yearSum(old) : null;
   html += `<div class="yr-sum"><div class="yr-sub">${v.year}년 손익</div><div class="yr-big">${won(sum.gain)}${pct(sum.gain, sum.base)}</div>
-    <div class="yr-sub">평가손익 변화 ${won(sum.moved)} · 실현손익 ${won(sum.realized)}${sum.div ? ` · 배당금 ${won(sum.div)}` : ''}${Math.round(sum.net) !== Math.round(sum.gain) ? `<br>수수료·세금을 뺀 손익 ${won(sum.net)}` : ''}${was ? `<br>저장된 결과 ${won(was.gain)}` : ''}</div>
+    <div class="yr-sub">평가손익 변화 ${won(sum.moved)} · 실현손익 ${won(sum.realized)}${sum.div ? ` · 배당금 ${won(sum.div)}` : ''}${Math.round(sum.net) !== Math.round(sum.gain) ? `<br>수수료·세금을 뺀 손익 ${won(sum.net)}` : ''}${!sum.due ? '' : sum.due.tax === null ? '<br>배당 종합과세로 더 낼 세금은 아직 빼지 않았습니다' : sum.due.tax ? `<br>(배당 종합과세로 더 낼 세금 ${fmt(sum.due.tax)}원 포함)` : ''}${was ? `<br>저장된 결과 ${won(was.gain)}` : ''}</div>
     <button class="yr-tap yr-sub" onclick="openDividends(${v.year})">${v.year}년 배당금 ${sum.div ? '보기' : '넣기'}</button></div>`;
   if (v.mode !== 'done') {
     // 정산하기 전에 볼 것
@@ -3853,7 +3884,9 @@ function renderSummary() {
           if (ya.taxRate > 0) totalTax += acctYearGain * (ya.taxRate / 100);
         }
       }
-      const netGain = yearGain - totalFee - totalTax;
+      // 배당금이 금융소득종합과세 기준을 넘은 해는 5월에 더 낼 세금도 뺀다
+      const dues = taxNow(), noOther = dues.find(t => t.tax === null), dueSum = noOther ? 0 : dues.reduce((n, t) => n + t.tax, 0);
+      const netGain = yearGain - totalFee - totalTax - dueSum;
       const netCls = netGain >= 0 ? 'up' : 'down';
 
       html = `<div class="summary-row" style="margin-bottom:6px">
@@ -3872,7 +3905,7 @@ function renderSummary() {
           </div>
         </div>
       </div>`;
-      if (totalFee > 0 || totalTax > 0) {
+      if (totalFee > 0 || totalTax > 0 || dues.length) {
         html += `<div class="summary-row" style="margin-bottom:8px">
           <div class="card summary-wide" style="background:var(--bg2);border:1px solid var(--border);padding:12px 18px;cursor:pointer" onclick="openJournalModal()">
             <div style="display:flex;align-items:baseline;justify-content:space-between">
@@ -3885,6 +3918,7 @@ function renderSummary() {
                 ${totalTax > 0 ? '<div>세금 -' + fmt(Math.round(totalTax)) + '원</div>' : ''}
               </div>
             </div>
+            ${dues.length ? `<button class="tax-line" onclick="event.stopPropagation();openDividends(${(noOther || dues[dues.length - 1]).year},true)"><span>배당 종합과세${noOther ? '' : ' (예상)'}</span><span>${noOther ? '다른 소득을 넣으면 계산' : `${dueSum ? '-' : ''}${fmt(dueSum)}원`} ›</span></button>` : ''}
           </div>
         </div>`;
       } else {
@@ -4321,7 +4355,7 @@ function quickShot() {
 }
 
 // ── 배당금 창 ── 세금을 뺀 실제 입금액을 받은 날·계좌와 함께 적는다. 받은 날부터 금년 손익에 더해진다
-let dv = null;   // 열려 있는 창 { year, form, edit: 고치는 것의 id, was: 고치기 전 내용, notice, shown: 화면에 보여 준 공지의 id들, busy: 배당을 확인하는 중 }
+let dv = null;   // 열려 있는 창 { year, tax: 종합과세 안내를 펼쳐 둠, form, edit: 고치는 것의 id, was: 고치기 전 내용, notice, shown: 화면에 보여 준 공지의 id들, busy: 배당을 확인하는 중 }
 const divOfYear = year => dividends.filter(d => yearOf(d.date) === year);
 const byDivDate = (a, b) => b.date.localeCompare(a.date) || cmpId(b.id, a.id);
 const divTotal = list => list.reduce((n, d) => n + d.amount, 0);
@@ -4332,12 +4366,14 @@ function blankDiv(year, keep) {
   const acct = accts.length + none === 1 ? accts[0] || '' : last && (last.acct ? accts.includes(last.acct) : none) ? last.acct || '' : accts.length ? null : '';   // null = 아직 고르지 않음
   return { date: year === yearOf(kstDay()) ? kstDay() : '', acct, amount: '', memo: '', usd: false, ...keep };
 }
-function openDividends(year = yearOf(kstDay())) {
+function openDividends(year = yearOf(kstDay()), tax = false) {
   pullFromStorage();
-  dv = { year, form: blankDiv(year), edit: '', was: '', notice: [], shown: [] };
+  dv = { year, form: blankDiv(year), edit: '', was: '', notice: [], shown: [], tax };
   document.getElementById('div-modal').classList.add('open');
   document.querySelector('#div-modal .modal').scrollTop = 0;
   renderDividends();
+  const box = tax && document.getElementById('div-tax');
+  if (box) box.scrollIntoView({ block: 'nearest' });
 }
 // 저장하지 않은 입력이 있는데 닫거나 옮기려 하면 묻는다
 const leaveDiv = () => !(dv.edit ? JSON.stringify(dv.form) !== dv.was : commaVal(dv.form.amount) > 0) || confirm('입력한 배당금을 저장하지 않고 그만둘까요?');
@@ -4719,13 +4755,37 @@ async function answerDivs(yes) {
 function taxHtml(year) {
   const gross = divGross(year), free = dividends.some(d => yearOf(d.date) === year && taxFree(d.acct));
   if (gross <= TAX_LINE) return gross >= TAX_LINE / 2 ? `<div class="check-help" id="div-tax" style="text-align:center">세전 ${manWon(gross)} · 금융소득종합과세 기준(이자와 합쳐 2,000만 원)까지 ${manWon(TAX_LINE - gross)}</div>` : '';
+  const other = otherOf(year);
   const body = `<div>세전 합계 ${manWon(gross)} (기준: 이자와 배당을 합쳐 한 해 2,000만 원)</div>
+    <div id="tax-sum">${taxSum(year)}</div>
+    <div class="q-cap"><label for="dv-other">배당 말고 다른 소득(근로·사업 등)의 과세표준 (없으면 0)</label></div>
+    <input id="dv-other" class="q-box" data-comma value="${other === null ? '' : fmt(other)}" oninput="setOther(${year},this.value)" onchange="render();renderSettle()" placeholder="예: 50,000,000" inputmode="numeric" autocomplete="off">
+    <div class="yr-sub" style="margin-bottom:8px">연말정산 원천징수영수증이나 종합소득세 신고서에 '과세표준'으로 적힌 금액입니다. 대략 넣어도 됩니다. 이 기기와 백업 파일에만 저장됩니다.</div>
     <div>· 2,000만 원을 넘은 몫은 근로·사업소득 같은 다른 소득과 합쳐 세금을 다시 계산합니다. ${year + 1}년 5월에 종합소득세를 신고해야 합니다.</div>
-    <div>· 고배당기업으로 공시된 곳의 배당은, 신고할 때 신청하면 따로 떼어 낮은 세율로 낼 수 있습니다.</div>
+    <div>· 고배당기업으로 공시된 곳의 배당은, 신고할 때 신청하면 따로 떼어 낮은 세율로 낼 수 있습니다. 그러면 위 금액보다 적을 수 있습니다.</div>
     <div>· 건강보험료가 오를 수 있습니다.</div>
-    <div>· 이 앱은 배당금만 압니다. 예금 이자 같은 다른 금융소득도 더해서 봐 주세요.${free ? ' ISA·연금 계좌로 적힌 배당은 뺐습니다.' : ''}</div>`;
-  return taxSeen().includes(taxKey(year)) ? `<details class="check-item" id="div-tax"><summary>🧾 금융소득종합과세 기준을 넘었습니다 (세전 ${manWon(gross)})</summary>${body}</details>`
+    <div>· 이 앱은 배당금만 압니다. 예금 이자나, 국내에 상장된 해외 ETF를 팔아 번 돈도 금융소득이니 더해서 봐 주세요.${free ? ' ISA·연금 계좌로 적힌 배당은 뺐습니다.' : ''}</div>`;
+  return taxSeen().includes(taxKey(year)) ? `<details class="check-item" id="div-tax"${dv && dv.tax ? ' open' : ''} ontoggle="if(dv)dv.tax=this.open"><summary id="tax-head">${taxHead(year)}</summary>${body}</details>`
     : `<div class="check-item" id="div-tax" style="border-color:var(--gold)"><b>🧾 ${year}년 배당금이 금융소득종합과세 기준을 넘었습니다</b>${body}<div class="check-btns"><button class="main" onclick="okTax(${year})">확인했습니다</button></div></div>`;
+}
+// 더 낼 세금
+function taxHead(year) {
+  const { tax } = divTax(year);
+  return `🧾 ${tax === null ? '금융소득종합과세 기준을 넘었습니다' : `배당 종합과세 · 더 낼 세금 ${tax ? `약 ${fmt(tax)}원` : '없음'}`} (세전 ${manWon(divGross(year))})`;
+}
+function taxSum(year) {
+  const { other, tax } = divTax(year), rate = other === null ? 0 : TAX_STEPS.filter(([from]) => other > from).pop();
+  if (tax === null) return "더 낼 세금은 다른 소득이 얼마인지에 따라 달라집니다. 아래에 넣으면 계산해서 '세후 실제 손익'에서 뺍니다.";
+  return `<b style="font-size:16px">${tax ? `더 낼 세금 약 ${fmt(tax)}원` : '더 낼 세금 없음'}</b><br>${tax ? "받을 때 뗀 세금 말고 더 내는 금액입니다. '세후 실제 손익'에서 뺐습니다." : '받을 때 뗀 세금으로 충분합니다. 신고는 해야 합니다.'}${rate ? ` (다른 소득 ${fmtMan(other)} 원, 세율 ${Math.round(rate[1] * 100)}% 구간)` : ''}`;
+}
+// 넣는 대로 저장하고 다시 계산한다. 지우면 넣지 않은 것으로 돌아간다
+function setOther(year, text) {
+  const all = otherIncome(), n = parseFloat(text.replace(/,/g, ''));
+  if (n >= 0) all[year] = Math.round(n); else delete all[year];
+  saveOther(all);
+  document.getElementById('tax-sum').innerHTML = taxSum(year);
+  const head = document.getElementById('tax-head');
+  if (head) head.textContent = taxHead(year);
 }
 function okTax(year) { setTaxSeen([...taxSeen(), taxKey(year)]); afterDivs([]); }
 async function recheckDivs() {
@@ -7074,7 +7134,8 @@ function exportData() {
     dailyPnl,
     journalBaseline,
     yearHistory,
-    dividends: [...dividends, ...divOff]
+    dividends: [...dividends, ...divOff],
+    otherIncome: otherIncome()
   };
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -7144,6 +7205,7 @@ function importData(e) {
     if (Array.isArray(data.portfolio)) { pf = data.portfolio; save(); }
     if (data.goldPremium > 0) { goldPremium = data.goldPremium; localStorage.setItem('gold_premium', goldPremium.toString()); }
     if (data.silverPremium > 0) { silverPremium = data.silverPremium; localStorage.setItem('silver_premium', silverPremium.toString()); }
+    if (data.otherIncome && typeof data.otherIncome === 'object') saveOther({ ...otherIncome(), ...Object.fromEntries(Object.entries(data.otherIncome).filter(([y, n]) => /^\d{4}$/.test(y) && n >= 0)) });
     // 지난해 정산 결과는 계좌 금액과 한 묶음 — 파일에 없으면(정산 전에 내보낸 백업) 이 기기의 정산도 남기지 않는다
     const settledHere = yearHistory, divsHere = dividends;
     splitDivs(withDivs ? data.dividends : [...dividends, ...divOff].filter(stays));
