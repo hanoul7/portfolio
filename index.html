@@ -210,6 +210,8 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
 .acct-parts { display: grid; gap: 1px; font-family: var(--mono); font-size: 12px; font-weight: 600; letter-spacing: -0.03em; white-space: nowrap; }
 .acct-eval { font-size: 15px; color: var(--text); }
 .acct-parts span { font: 400 11px var(--sans); color: var(--text3); }
+.ya-how { margin: 0 0 8px; font-size: 11px; line-height: 1.5; color: var(--text2); }
+input[data-ya]::placeholder { font-size: 11px; }
 /* 종목 줄: 이름·오늘 / 수량·평가금액 */
 .stock-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 10px; align-items: baseline; padding: 8px; border-top: 1px solid var(--border); border-radius: 8px; white-space: nowrap; font-family: var(--mono); cursor: pointer; }
 .stock-row > :nth-child(even) { text-align: right; }
@@ -1864,61 +1866,59 @@ function calcYearGain() {
   return { yearGain, acctMap, totalCurPnl, totalYearEndPnl, totalRealized, div };
 }
 
-// 금년 매도(실현)분의 매입원가(원화)를 계좌별로 복원 — 손익율 분모에 사용
-// 거래기록의 매도 trade에 저장된 prevAvg(매도시점 평단)·qty·prevAvgFx로 계산
-function realizedCostByAcct() {
-  const yr = new Date().getFullYear();
-  const map = {};
-  for (const e of journalLog) {
-    if (!e.date || parseInt(e.date.slice(0, 4), 10) !== yr) continue;
-    for (const t of (e.trades || [])) {
-      if (t.type !== 'sell') continue;
-      const qty = t.qty || 0;
-      const prevAvg = t.prevAvg || 0;
-      if (qty <= 0 || prevAvg <= 0) continue;
-      let cost;
-      if (t.market === 'US') {
-        const fx = t.prevAvgFx > 0 ? t.prevAvgFx : (t.avgFx > 0 ? t.avgFx : (usdkrw > 0 ? usdkrw : 0));
-        cost = prevAvg * qty * fx;
-      } else {
-        cost = prevAvg * qty;
-      }
-      const key = t.acct || '';
-      map[key] = (map[key] || 0) + cost;
-    }
-  }
-  return map;
-}
-
-// ── 올해 새로 넣은 돈 (거래 기록으로 계산, 원화) ──
-// 손익률 분모에 더할 금액. 판 돈은 계좌에 남아 다음 매수에 먼저 쓰인다고 보고, 그것으로 모자라 더 넣어야 했던 금액만 센다:
-// 날짜순으로 (매수 − 매도)를 더해 가며 가장 컸던 값. 그래서 팔아 두었다고 분모가 줄지도, 회전매매로 부풀지도 않는다.
-// 계좌에서 실제로 뺀 돈은 거래로 알 수 없으므로 '올해 순입출금'에 직접 넣는다. 전제: 올해 거래 기록이 빠짐없이 있을 것.
-// rows = 함께 볼 계좌들 { name, start: 작년말 원가, cost: 지금 원가, exact: 정산으로 시작한 해라 작년말 원가가 정확한지 }.
-//   전체 손익률은 계좌들을 합쳐서 봐야 계좌끼리 옮긴 돈이 두 번 들어가지 않는다.
-//   exact면 기록 없이 늘거나 준 보유(종목 추가·수량 편집)까지 맞춘다
-// year = 그 해의 거래만 (없으면 마지막으로 정산한 해 뒤의 거래 모두), fx = 환율이 없는 거래에 쓸 값
-function moneyIn(rows, year, fx = usdkrw) {
-  const names = new Set(rows.map(r => r.name)), settled = yearHistory.filter(Y => !Y.skipped).pop(), open = settled ? settled.year + 1 : openYear(), days = {};
-  let extra = rows.reduce((n, r) => n + (r.cost || 0) - (r.start || 0), 0), sum = 0, peak = 0;
+// ── 투자금 (손익률의 분모, 원화) = 작년말 평가금액 + 올해 새로 넣은 돈 ──
+// 새로 넣은 돈: 판 돈은 계좌에 남아 다음 매수에 먼저 쓰인다고 보고, 그것으로 모자라 더 넣어야 했던 금액만 센다.
+//   날짜순으로 (매수 − 매도 − 배당금)을 더해 가며 가장 컸던 값이라, 팔아 두었다고 투자금이 줄지도 회전매매로 부풀지도 않는다.
+//   주식에 더 들어간 돈은 모두 합쳐 (늘어난 원가 − 실현손익)이다. 기록의 (매수 − 매도)가 이와 다르면 기록에 없는 거래(종목 추가,
+//   수량 편집, 직접 넣은 실현 수익금)가 있는 것이고, 언제인지 모르므로 그 차이는 처음부터 있던 것으로 친다.
+// 작년말 평가금액을 모르는 계좌는 지금 보유 원가에서 올해 거래를 거꾸로 빼고 작년말 손익액을 더해 추정한다.
+// 계좌에서 실제로 뺀 돈은 거래로 알 수 없으므로 '올해 순입출금'에 직접 넣는다 (넣은 계좌는 그 값을 더한다).
+//
+// rows = 계좌들 { name, was: 작년말 평가금액(모르면 null), pnl: 작년말 손익액, cost: 보유 원가, realized: 실현손익, typed: 직접 넣은 순입출금(없으면 null) }
+//   → 각 줄에 start(작년말 금액), calc(기록으로 계산한 새로 넣은 돈), flow(투자금에 더할 금액)를 적는다
+// 돌려주는 값 = 순입출금을 직접 넣지 않은 계좌들을 합쳐서 본 새로 넣은 돈. 한 계좌에서 판 돈으로 다른 계좌에서 산 것은 두 번 세지 않는다
+// year = 그 해의 거래만 (없으면 금년 손익이 쌓이기 시작한 뒤의 거래 모두), fx = 환율이 없는 거래에 쓸 값
+function invest(rows, year, fx = usdkrw) {
+  // (정산하지 않고 넘긴 해는 금년 손익에 이어서 쌓인다)
+  const settled = yearHistory.filter(Y => !Y.skipped).pop(), open = settled ? settled.year + 1 : yearHistory.length ? yearHistory[0].year : openYear();
+  const mine = day => year ? yearOf(day) === year : yearOf(day) >= open, by = new Map(rows.map(r => [r.name, { r, days: {}, net: 0, got: 0 }]));
   for (const e of journalLog) for (const t of (e.trades || [])) {
-    if ((t.type !== 'buy' && t.type !== 'sell') || !names.has(t.acct || '')) continue;
-    const day = tradeDay(e, t), y = yearOf(day), won = wonOf(t, fx);
-    if (!y || (year ? y !== year : y < open)) continue;
-    days[day] = (days[day] || 0) + (t.type === 'buy' ? won : -won);
-    extra += t.type === 'buy' ? -won : won - (t.realized || 0);
+    const f = by.get(t.acct || ''), day = tradeDay(e, t);
+    if (!f || (t.type !== 'buy' && t.type !== 'sell') || !mine(day)) continue;
+    const won = wonOf(t, fx) * (t.type === 'buy' ? 1 : -1);
+    f.days[day] = (f.days[day] || 0) + won;
+    f.net += won;
+    if (t.type === 'sell') f.got += t.realized || 0;
   }
   // 배당금은 판 돈처럼 계좌 안에서 생긴 돈이므로, 그 돈으로 다시 산 것은 새로 넣은 돈이 아니다
-  for (const d of dividends) if (names.has(d.acct || '') && (year ? yearOf(d.date) === year : yearOf(d.date) >= open)) days[d.date] = (days[d.date] || 0) - d.amount;
-  for (const d of Object.keys(days).sort()) peak = Math.max(peak, sum += days[d]);
-  if (Math.abs(extra) < 10000 || !rows.every(r => r.exact)) extra = 0;
-  return Math.max(0, Math.round(peak + extra));
+  for (const d of dividends) {
+    const f = by.get(d.acct || '');
+    if (f && mine(d.date)) f.days[d.date] = (f.days[d.date] || 0) - d.amount;
+  }
+  const most = list => {
+    const days = {};
+    let sum = 0, peak = 0;
+    for (const f of list) for (const d in f.days) days[d] = (days[d] || 0) + f.days[d];
+    for (const d of Object.keys(days).sort()) peak = Math.max(peak, sum += days[d]);
+    return peak;
+  };
+  for (const f of by.values()) {
+    const { r, net, got } = f, peak = most([f]);
+    // 추정할 때 기록보다 더 잃은 것은 그만큼 더 들어 있던 돈이다. 더 번 것은 현금으로 남아 있을 수 있으므로 빼지 않는다
+    r.start = r.was === null ? Math.max(0, Math.round(r.cost + r.pnl - net - Math.min(r.realized, got))) : r.was;
+    const gap = r.cost - (r.start - r.pnl) - r.realized - net;
+    f.extra = Math.abs(gap) < 10000 ? 0 : Math.max(gap, -peak);
+    r.calc = Math.max(0, Math.round(peak + f.extra));
+    r.flow = r.typed === null ? r.calc : r.typed;
+  }
+  const auto = [...by.values()].filter(f => f.r.typed === null);
+  return Math.max(0, Math.round(most(auto) + auto.reduce((n, f) => n + f.extra, 0)));
 }
 
-// 손익 계좌 모달: 거래 기록으로 계산한 값을 순입출금 칸에 채움
+// 손익 계좌 모달: 직접 넣어 둔 순입출금을 지워 거래 기록으로 계산한 값을 쓰게 한다
 function fillNetFlow(i) {
-  const el = document.querySelector(`[data-ya="${i}"][data-field="yearNetFlow"]`), ya = el && yearAccounts.find(a => a.name === el.dataset.acct);
-  if (ya) el.value = moneyIn([flowRow(ya)]).toLocaleString();
+  const el = document.querySelector(`[data-ya="${i}"][data-field="yearNetFlow"]`);
+  if (el) Object.assign(el, { value: '', placeholder: '자동 ' + fmtSign(yearNow().rows.get(el.dataset.acct).calc) });
 }
 
 // ── 올해 실현손익 (거래기록 기준, 기준점 확정분 반영) ──
@@ -1976,8 +1976,8 @@ function snapshotDailyPnl() {
 // 그해 마지막 종가로 손익을 확정해 yearHistory에 남기고, 새해 손익은 0원에서 다시 시작한다. 보유 수량과 평단은 바꾸지 않는다.
 //   정산 전의 금년 손익 = 정산한 해의 손익 + 새해 손익   (종가가 얼마든 빠지거나 겹치는 금액이 없다)
 // yearHistory = [{ year, at, fx, fxDay, accts, items }]  (정산하지 않고 넘긴 해는 { year, at, skipped: true })
-//   accts: { name, prevPnl, prevEval, prevFx, flowWas, auto, feeRate, taxRate } — 정산 직전의 계좌 값 (취소하면 되돌릴 값)
-//          + realized = 그해 실현손익, flow = 분모에 넣은 순입출금 (flowLog = 거래 기록으로 계산한 '새로 넣은 돈')
+//   accts: { name, prevPnl, prevEval, prevFx, flowWas, flowSet, auto, feeRate, taxRate } — 정산 직전의 계좌 값 (취소하면 되돌릴 값)
+//          + realized = 그해 실현손익, flow = 투자금에 더한 금액 (flowLog = 거래 기록으로 계산한 calc를 썼다), seed = 작년말 평가금액을 몰라 추정한 값
 //   items: { key, acct, ticker, market, name, qty, cost, close, day } — 연말 보유. cost = 매입 원가(원), close = 종가(미국은 달러),
 //          day = 그 종가의 날짜. close가 없으면 원가로 평가한다. typed/fixed = 종가/수량을 직접 넣음. (qty 0 = heldAt의 원가 차이)
 //   closes: 나중에 다 판 것으로 바뀐 종목의 종가 (되돌리면 다시 쓴다)
@@ -2200,23 +2200,33 @@ function followDivs(all) {
   if (sealed) sealUndo();
 }
 
-// 손익률의 분모 = 작년말 평가금액 + 올해 순입출금 (작년말 금액이 없으면 보유 원가).
-// 정산으로 시작한 해(flowAuto가 있음)는 새로 넣은 돈을 거래 기록에서 자동으로 계산한다 (순입출금을 직접 넣으면 flowAuto = false, 그 값을 쓴다)
-// (매입환율이 없는 미국 종목은 환율만 움직여도 원가가 달라 보이므로 작년말 환율로 맞춰 비교한다)
-const costNow = (name, fx) => pf.reduce((n, s) => n + ((s.acct || '') === name ? s.avg * s.qty * (s.market === 'US' ? s.avgFx || fx || usdkrw : 1) : 0), 0);
-const flowRow = ya => ({ name: ya.name || '', start: (ya.yearEndEval || 0) - (ya.yearEndPnl || 0), cost: costNow(ya.name || '', ya.yearEndFx), exact: ya.flowAuto !== undefined });
-const flowOf = ya => ya.flowAuto ? moneyIn([flowRow(ya)]) : (ya.yearNetFlow || 0);
-const baseOf = (ya, cost) => !ya ? cost : ya.flowAuto !== undefined ? (ya.yearEndEval || 0) + flowOf(ya) || cost : ya.yearEndEval > 0 ? ya.yearEndEval + flowOf(ya) : cost;
-// 여러 계좌를 합친 분모. costs = Map(계좌명 → 보유 원가). 정산으로 시작한 해와 보유 종목이 하나도 없을 때는 모두 판 계좌도 넣는다 (그 계좌의 손익도 금년 손익에 들어 있으므로)
-function baseTotal(costs) {
-  const auto = [];
-  let base = 0;
-  for (const name of new Set([...costs.keys(), ...yearAccounts.map(a => a.name || '')])) {
-    const ya = yearAccounts.find(a => (a.name || '') === name), cost = costs.get(name) || 0;
-    if (ya && ya.flowAuto) { auto.push(flowRow(ya)); base += ya.yearEndEval || 0; }
-    else if (costs.has(name) || !costs.size || (ya && ya.flowAuto === false)) base += baseOf(ya, cost);
+// 정산으로 시작한 해(auto가 있음)는 작년말 평가금액이 정해져 있다. 아니면 직접 넣은 값이 있을 때만 안다
+const noStart = (auto, amount) => auto === undefined && !(amount > 0);
+// 새로 넣은 돈을 자동으로 계산하는 계좌인지. 순입출금을 직접 넣으면 정산으로 시작한 해는 flowAuto = false, 아니면 flowSet = true가 된다
+const isAuto = (auto, typed) => auto !== undefined ? auto : !typed;
+// 지금 열려 있는 해의 계좌별 손익과 투자금 (정산한 해는 yearSum). base = 전체 투자금 — 모두 판 계좌도 넣는다 (그 계좌의 손익도 금년 손익에 들어 있으므로)
+function yearNow() {
+  const rows = new Map();
+  for (const name of new Set([...pf.map(s => s.acct || ''), ...yearAccounts.map(a => a.name || '')])) {
+    const ya = yearAccounts.find(a => (a.name || '') === name) || autoFlow(), guess = noStart(ya.flowAuto, ya.yearEndEval);
+    rows.set(name, { name, guess, was: guess ? null : ya.yearEndEval || 0, fx: guess ? 0 : ya.yearEndFx, pnl: ya.yearEndPnl || 0, realized: ya.realized || 0,
+      typed: isAuto(ya.flowAuto, ya.flowSet || ya.yearNetFlow) ? null : ya.yearNetFlow || 0, cost: 0, held: 0, value: 0 });
   }
-  return base + (auto.length ? moneyIn(auto) : 0);
+  for (const s of pf) {
+    const r = rows.get(s.acct || ''), p = px[s.id], amount = s.avg * s.qty, held = amount * (s.market === 'US' ? s.avgFx || usdkrw : 1);
+    r.held += held;
+    r.value += p ? p.priceKrw * s.qty : held;
+    // 매입환율이 없는 미국 종목은 환율만 움직여도 원가가 달라 보이므로 작년말 환율로 맞춰 비교한다
+    r.cost += s.market === 'US' && !s.avgFx && r.fx ? amount * r.fx : held;
+  }
+  const list = [...rows.values()], all = invest(list);
+  for (const r of list) {
+    // 환차익은 (value − held)에 이미 들어 있다 (priceKrw = 현재가 × 현재 환율) — 따로 더하지 않는다
+    r.gain = r.value - r.held - r.pnl + r.realized + divNow(r.name);
+    r.base = r.start + r.flow > 0 ? r.start + r.flow : r.held;
+    r.pct = r.base > 0 ? r.gain / r.base * 100 : 0;
+  }
+  return { rows, base: list.reduce((n, r) => n + (r.typed === null ? r.start : r.base), 0) + all || list.reduce((n, r) => n + r.held, 0) };
 }
 // 정산으로 시작한 해에 새로 생긴 계좌에도 같은 방법을 쓴다
 const autoFlow = () => { const Y = yearHistory[yearHistory.length - 1]; return Y && !Y.skipped ? { flowAuto: true } : {}; };
@@ -2277,7 +2287,7 @@ function heldAt(year, fx, end = yearEnd(year), dayOf = tradeDay) {
 }
 const valueAt = (x, fx) => !(x.qty > 0) ? 0 : x.close == null ? x.cost : Math.round(x.close * x.qty * (x.market === 'US' ? fx : 1));
 const heldItems = Y => Y.items.filter(x => x.qty > 0);
-// 정산한 해의 계좌별·전체 손익과 수익률. 분모는 화면의 금년 손익률과 같다 (연말에 보유가 없는 계좌는 분모에 넣지 않는다)
+// 정산한 해의 계좌별·전체 손익과 수익률. base = 투자금 (화면의 금년 손익률과 같은 방법)
 function yearSum(Y) {
   const divs = new Map(), accts = [...(Y.accts || [])];
   for (const d of dividends) if (yearOf(d.date) === Y.year) divs.set(d.acct || '', (divs.get(d.acct || '') || 0) + d.amount);
@@ -2285,26 +2295,27 @@ function yearSum(Y) {
   const rows = accts.map(a => {
     const its = (Y.items || []).filter(x => x.acct === a.name), cost = its.reduce((n, x) => n + x.cost, 0), same = its.reduce((n, x) => n + x.cost * (x.noFx && a.prevFx && Y.fx ? a.prevFx / Y.fx : 1), 0), value = its.reduce((n, x) => n + valueAt(x, Y.fx), 0);
     const div = divs.get(a.name) || 0, pnl = value - cost, gain = pnl - (a.prevPnl || 0) + (a.realized || 0) + div, count = its.filter(x => x.qty > 0).length, flow = a.flow || 0;
-    const auto = a.auto !== undefined, base = auto ? (a.prevEval || 0) + flow || cost : !count ? 0 : a.prevEval > 0 ? a.prevEval + flow : cost;
-    return { ...a, count, cost, same, value, pnl, div, gain, base, calc: !!a.flowLog && (auto || (count > 0 && a.prevEval > 0)) };   // calc = 분모에 거래 기록으로 계산한 금액을 썼다, same = 작년말 환율로 맞춘 원가
+    const guess = noStart(a.auto, a.prevEval), start = (guess ? a.seed : a.prevEval) || 0, base = start + flow > 0 ? start + flow : cost;
+    return { ...a, count, cost, same, value, pnl, div, gain, guess, start, base };   // same = 작년말 환율로 맞춘 원가
   });
-  const sum = (k, list = rows) => list.reduce((n, r) => n + (r[k] || 0), 0), calc = rows.filter(r => r.calc);
+  const sum = (k, list = rows) => list.reduce((n, r) => n + (r[k] || 0), 0), auto = rows.filter(r => r.flowLog);
   const keep = rows.reduce((n, r) => n + Math.max(0, r.gain - r.div) * ((r.feeRate || 0) + (r.taxRate || 0)) / 100, 0);   // 배당금은 이미 세금을 뺀 금액
-  const base = sum('base') + (calc.length > 1 && Y.flowAll !== undefined ? Y.flowAll - sum('flow', calc) : 0);
+  const base = rows.reduce((n, r) => n + (r.flowLog ? r.start : r.base), 0) + (Y.flowAll !== undefined ? Y.flowAll : sum('flow', auto)) || sum('cost');
   return { rows, gain: sum('gain'), base, realized: sum('realized'), div: sum('div'), moved: sum('pnl') - sum('prevPnl'), value: sum('value'), net: sum('gain') - keep };
 }
-// 새로 넣은 돈을 거래 기록으로 계산하는 계좌들의 금액을 다시 구한다. flowAll = 그 계좌들을 합쳐서 본 금액
-const yearRow = r => ({ name: r.name, start: (r.prevEval || 0) - (r.prevPnl || 0), cost: r.same, exact: r.auto !== undefined });
+// 계좌들의 투자금을 다시 구한다. flowAll = 거래 기록으로 계산하는 계좌들을 합쳐서 본 새로 넣은 돈
 function setFlows(Y, fx = Y.fx || usdkrw) {
-  const rows = yearSum(Y).rows;
-  for (const r of rows) if (r.flowLog) acctIn(Y, r.name).flow = moneyIn([yearRow(r)], Y.year, fx);
-  Y.flowAll = moneyIn(rows.filter(r => r.calc).map(yearRow), Y.year, fx);
+  const rows = yearSum(Y).rows.filter(r => !r.divOnly).map(r => ({
+    name: r.name, was: r.guess ? null : r.prevEval || 0, pnl: r.prevPnl || 0, cost: r.guess ? r.cost : r.same, realized: r.realized || 0, typed: r.flowLog ? null : r.flowWas || 0,
+  }));
+  Y.flowAll = invest(rows, Y.year, fx);
+  for (const { name, was, start, calc, flow } of rows) Object.assign(acctIn(Y, name), { flow, calc }, was === null && { seed: start });
 }
 function acctIn(Y, name) {
   let a = Y.accts.find(x => x.name === name);
   if (!a) {
     const ya = yearAccounts.find(x => (x.name || '') === name) || {};
-    Y.accts.push(a = { name, prevPnl: 0, prevEval: 0, flow: 0, realized: 0, feeRate: ya.feeRate || 0, taxRate: ya.taxRate || 0 });
+    Y.accts.push(a = { name, prevPnl: 0, prevEval: 0, flow: 0, flowLog: true, ...(yearHistory.some(y => !y.skipped && y.year < Y.year) && { auto: true }), realized: 0, feeRate: ya.feeRate || 0, taxRate: ya.taxRate || 0 });
   }
   return a;
 }
@@ -2389,7 +2400,9 @@ function renameYearAcct(from, to) {
     if (Y.skipped) return Y;
     const was = Y.accts.find(a => a.name === from), same = Y.accts.find(a => a.name === to);
     if (was && same) {
-      for (const k of ['prevPnl', 'prevEval', 'flow', 'flowWas', 'realized']) same[k] = (same[k] || 0) + (was[k] || 0);
+      // 한쪽만 작년말 평가금액을 알면 다른 쪽은 추정한 값으로 합친다
+      if (was.prevEval > 0 || same.prevEval > 0) for (const a of [was, same]) a.prevEval = a.prevEval || a.seed || 0;
+      for (const k of ['prevPnl', 'prevEval', 'seed', 'flow', 'calc', 'flowWas', 'realized']) same[k] = (same[k] || 0) + (was[k] || 0);
       Y.accts = Y.accts.filter(a => a !== was);
     } else if (was) was.name = to;
     return mapItems(Y, k => k.startsWith(from + '|') ? { key: to + k.slice(from.length), acct: to } : null);
@@ -2430,6 +2443,7 @@ function closeYear(Y) {
   const later = realizedAfter(Y.year), sum = yearSum(Y);
   yearHistory.push(Y);
   for (const r of sum.rows.filter(r => !r.divOnly)) {
+    delete yearAcct(r.name).flowSet;
     Object.assign(yearAcct(r.name), { yearEndPnl: r.pnl, yearEndEval: r.value, realized: later[r.name] || 0, yearNetFlow: 0, yearEndFx: Y.items.some(x => x.acct === r.name && x.market === 'US') ? Y.fx : 0, flowAuto: true });
   }
   baselineShift(Y, -1);
@@ -2445,6 +2459,7 @@ function reopenYear() {
       const ya = yearAcct(a.name);
       Object.assign(ya, { yearEndPnl: a.prevPnl || 0, yearEndEval: a.prevEval || 0, yearEndFx: a.prevFx || 0, realized: (ya.realized || 0) + (a.realized || 0), yearNetFlow: a.flowWas || 0 });
       if (a.auto === undefined) delete ya.flowAuto; else ya.flowAuto = a.auto;
+      if (a.flowSet) ya.flowSet = true;
     }
     if (!autoFlow().flowAuto) for (const ya of yearAccounts) if (!Y.accts.some(a => a.name === (ya.name || ''))) delete ya.flowAuto;
     baselineShift(Y, 1);
@@ -2537,7 +2552,7 @@ function buildYear(v) {
   }).filter(x => x.qty > 0);
   for (const { key, acct, ticker, market, name, qty, cost } of all) if (!qty && cost) items.push({ key, acct, ticker, market, name, qty, cost: Math.round(cost), close: null, day: '' });
   const accts = (v.old ? v.old.accts : yearAccounts.map(a => ({
-    name: a.name || '', prevPnl: a.yearEndPnl || 0, prevEval: a.yearEndEval || 0, prevFx: a.yearEndFx || 0, flowWas: a.yearNetFlow || 0, auto: a.flowAuto, flowLog: !!a.flowAuto,
+    name: a.name || '', prevPnl: a.yearEndPnl || 0, prevEval: a.yearEndEval || 0, prevFx: a.yearEndFx || 0, flowWas: a.yearNetFlow || 0, ...(a.flowSet && { flowSet: true }), auto: a.flowAuto, flowLog: isAuto(a.flowAuto, a.flowSet || a.yearNetFlow),
     realized: (a.realized || 0) - (later[a.name || ''] || 0), feeRate: a.feeRate || 0, taxRate: a.taxRate || 0,
   }))).map(a => ({ ...a, flowLog: v.flow.has(a.name) ? v.flow.get(a.name) : !!a.flowLog, flow: a.flowWas || 0 }));
   v.fresh = held.filter(x => x.fresh && !v.qty.has(x.key));
@@ -2675,13 +2690,20 @@ function keepHeld(btn) {
   renderSettle();
 }
 
-// 분모의 순입출금을 거래 기록으로 계산한 값과 직접 넣어 둔 값 사이에서 바꾼다
+// 투자금에 더하는 돈을 거래 기록으로 계산한 값과 직접 넣어 둔 순입출금 사이에서 바꾼다
+const autoAcct = a => isAuto(a.auto, a.flowSet || a.flowWas);
 function pickFlow(btn) {
   const a = yr && yr.out.accts.find(x => x.name === btn.dataset.acct);
   if (a) yr.flow.set(a.name, !a.flowLog);
   renderSettle();
 }
 
+// 투자금을 무엇으로 셈했는지. log = 새로 넣은 돈을 거래 기록으로 계산, guess = 작년말 금액은 추정
+function madeOf(start, flow, log, guess) {
+  const from = `작년말 ${fmtMan(start)}${guess ? '(추정)' : ''}`, more = `${log ? '새로 넣은 돈' : '순입출금'} ${fmtMan(Math.abs(flow))}`;
+  const parts = !(start + flow > 0) ? ['보유 원가'] : !(start > 0) ? [more] : !flow ? [from] : [from, `${flow < 0 ? '−' : '+'} ${more}`];
+  return ' = ' + parts.map(t => `<span style="white-space:nowrap">${t}</span>`).join(' ');
+}
 function renderSettle() {
   const el = document.getElementById('settle-content'), v = yr;
   if (!v) return;
@@ -2737,7 +2759,7 @@ function renderSettle() {
     }
     for (const r of sum.rows) {
       const a = was.rows.find(x => x.name === r.name);
-      if (a && (r.calc || a.calc) && Math.abs((r.flow || 0) - (a.flow || 0)) >= 1) lines.push(`${esc(r.name || '미지정')} 분모에 더한 금액 ${fmtSign(a.flow || 0)}원 → ${fmtSign(r.flow || 0)}원`);
+      if (a && Math.abs(r.base - a.base) >= 1) lines.push(`${esc(r.name || '미지정')} 투자금 ${fmt(Math.round(a.base))}원 → ${fmt(Math.round(r.base))}원`);
     }
     if (Math.abs(old.fx - Y.fx) >= 0.005) lines.push(`환율 ${fmtNum(+old.fx.toFixed(2))} → ${fmtNum(+Y.fx.toFixed(2))}원`);
     v.same = !lines.length;
@@ -2749,10 +2771,9 @@ function renderSettle() {
   // 계좌별 + 종목별
   html += '<div class="check-title">계좌별</div>';
   for (const r of sum.rows.filter(r => r.count || Math.round(r.gain))) {
-    // 분모 = 작년말 평가금액 + 새로 넣은 돈(거래 기록으로 계산) 또는 순입출금(직접 넣은 값)
-    const flow = Math.round(r.flow || 0), other = v.mode === 'done' || !(r.prevEval > 0) || (!r.count && r.auto === undefined) ? flow : r.flowLog ? r.flowWas || 0 : moneyIn([yearRow(r)], v.year, v.rate || v.live);
-    const made = r.prevEval > 0 ? (flow ? ` = 작년말 ${fmtKr(r.prevEval)} ${flow < 0 ? '−' : '+'} ${r.calc ? '새로 넣은 돈' : '순입출금'} ${fmtKr(Math.abs(flow))}` : ' (작년말 평가금액)') : r.calc && flow > 0 ? ' (새로 넣은 돈)' : ' (보유 원가)';
-    html += `<div class="yr-row"><b>${esc(r.name || '미지정')}</b><div style="text-align:right">${won(r.gain)}${pct(r.gain, r.base)}${r.base > 0 ? `<div class="yr-sub">분모 ${fmt(Math.round(r.base))}원${made}</div>` : ''}${Math.abs(other - flow) >= 10000 && (!r.auto || r.flowWas)
+    // 순입출금을 직접 넣어 둔 계좌는 거래 기록으로 계산한 값과 바꿔 볼 수 있다
+    const flow = Math.round(r.flow || 0), other = v.mode === 'done' || autoAcct(r) ? flow : r.flowLog ? r.flowWas || 0 : r.calc || 0;
+    html += `<div class="yr-row"><b>${esc(r.name || '미지정')}</b><div style="text-align:right">${won(r.gain)}${pct(r.gain, r.base)}${r.base > 0 ? `<div class="yr-sub">투자금 ${fmt(Math.round(r.base))}원${madeOf(r.start, flow, r.flowLog, r.guess)}</div>` : ''}${Math.abs(other - flow) >= 10000
       ? `<button class="yr-tap yr-sub" data-acct="${esc(r.name)}" onclick="pickFlow(this)">${r.flowLog ? '직접 넣어 둔 순입출금' : '새로 넣은 돈(거래 기록)'} ${fmtSign(other)}원으로 바꾸기</button>` : ''}</div></div>`;
   }
   const open = v.open !== undefined ? v.open : v.mode === 'new' || (v.mode === 'redo' && (v.blank.length || v.late.length || v.needFx));
@@ -2848,7 +2869,7 @@ async function undoYear() {
   if (!saveTogether(reopenYear)) return;
   sealUndo();
   // 직접 넣었던 종가·수량과 고른 분모는 다시 정산할 때 이어서 쓴다
-  if (!Y.skipped) yrKept = { year: Y.year, mode: 'new', got: Y.at, typed: { ...typedOf(Y), flow: new Map(Y.accts.filter(a => !!a.flowLog !== !!a.auto).map(a => [a.name, !!a.flowLog])) } };
+  if (!Y.skipped) yrKept = { year: Y.year, mode: 'new', got: Y.at, typed: { ...typedOf(Y), flow: new Map(Y.accts.filter(a => !!a.flowLog !== autoAcct(a)).map(a => [a.name, !!a.flowLog])) } };
   openSettle(Y.year);
   if (yr) yr.undone = !Y.skipped;
   afterSettle();
@@ -2930,6 +2951,11 @@ function fmtCompact(n) {
     return sign + man.toLocaleString() + '만';
   }
   return sign + Math.round(abs).toLocaleString();
+}
+// 247,250,000 → "2억 4,725만"
+function fmtMan(n) {
+  const man = Math.round(Math.abs(n) / 10000), eok = Math.floor(man / 10000), rest = man % 10000;
+  return !man ? fmt(n) : (n < 0 ? '-' : '') + [eok && eok.toLocaleString() + '억', rest && rest.toLocaleString() + '만'].filter(Boolean).join(' ');
 }
 function fmtKr(n) {
   const abs = Math.abs(Math.round(n));
@@ -3585,13 +3611,10 @@ function renderList() {
     acctStats[key] = { cost, eval: ev, day: daySum(dayNow.rows.filter(r => r.acct === key)) };
   }
 
-  // 금년 실현분 매입원가 (손익율 분모 = 현재 보유원가 + 올해 실현분 원가)
-  // (금년손익율 분모는 작년말 평가금액 기반으로 변경 — realizedCostByAcct는 미사용)
-
   // 계좌를 비중(평가액) 순으로 정렬
   groupKeys.sort((a, b) => (acctStats[b]?.eval || 0) - (acctStats[a]?.eval || 0));
 
-  const hasMultiAcct = groupKeys.length > 1 || (groupKeys.length === 1 && groupKeys[0] !== '');
+  const hasMultiAcct = groupKeys.length > 1 || (groupKeys.length === 1 && groupKeys[0] !== ''), now = yearNow();
 
   el.innerHTML = groupKeys.map(key => {
     // 종목을 전일대비 손익 절대값 순으로 정렬
@@ -3618,18 +3641,12 @@ function renderList() {
     let groupBg = 'var(--bg2)';
     let groupBorder = 'var(--border2)';
     if (ya) {
-      const curPnl = stat.eval - stat.cost;
-      // 환차익은 curPnl에 이미 포함 (priceKrw가 현재환율 환산) — 별도 가산 금지
-      const yg = (curPnl - (ya.yearEndPnl || 0)) + (ya.realized || 0) + divNow(key);
-      // 분모 = 작년말 평가금액 + 올해 순입출금 또는 새로 넣은 돈 (시드 기준) — 미입력 시 보유원가로 대체
-      // (기존 '보유원가+올해 매도원가 누적'은 회전매매 시 분모가 중복 팽창하던 문제)
-      const yDenom = baseOf(ya, stat.cost);
-      const yPct = yDenom > 0 ? (yg / yDenom) * 100 : 0;
+      const { gain: yg, base, pct: yPct } = now.rows.get(key);
       const intensity = Math.min(Math.abs(yPct) / 30, 1);
       const alpha = (0.03 + intensity * 0.10).toFixed(2);
       groupBg = yg >= 0 ? `rgba(16,185,129,${alpha})` : `rgba(239,68,68,${alpha})`;
       groupBorder = yg >= 0 ? `rgba(16,185,129,${(0.15 + intensity * 0.25).toFixed(2)})` : `rgba(239,68,68,${(0.15 + intensity * 0.25).toFixed(2)})`;
-      yearHtml = `<div><span>금년</span> <b class="${signCls(Math.round(yg))}">${wonSign(yg)} (${pctSign(yPct)})</b></div>`;
+      yearHtml = `<div><span>금년</span> <b class="${signCls(Math.round(yg))}">${wonSign(yg)} (${pctSign(yPct)})</b></div>` + (base > 0 ? `<div><span>투자금 ${fmtMan(base)}</span></div>` : '');
     }
 
     // 비중
@@ -3816,14 +3833,13 @@ function renderSummary() {
     if (ygResult) {
       const { yearGain, acctMap } = ygResult;
       const cls = yearGain >= 0 ? 'up' : 'down';
-      // 분모 = Σ작년말 평가금액 + 올해 순입출금 또는 새로 넣은 돈, 미입력 계좌는 보유원가로 대체
-      const totalAcctCost = baseTotal(new Map(Object.entries(acctMap).map(([name, a]) => [name === '(미지정)' ? '' : name, a.cost])));
-      const yearPctVal = totalAcctCost > 0 ? (yearGain / totalAcctCost) * 100 : 0;
+      const { base } = yearNow();
+      const yearPctVal = base > 0 ? (yearGain / base) * 100 : 0;
       const intensity = Math.min(Math.abs(yearPctVal) / 30, 1);
       const alpha = (0.06 + intensity * 0.18).toFixed(2);
       const bg = yearGain >= 0 ? `rgba(16,185,129,${alpha})` : `rgba(239,68,68,${alpha})`;
       const borderClr = yearGain >= 0 ? `rgba(16,185,129,${(0.2 + intensity * 0.3).toFixed(2)})` : `rgba(239,68,68,${(0.2 + intensity * 0.3).toFixed(2)})`;
-      let subParts = [totalAcctCost > 0 ? `(${yearPctVal >= 0 ? '+' : ''}${yearPctVal.toFixed(2)}%)` : '—'];
+      let subParts = [base > 0 ? `(${yearPctVal >= 0 ? '+' : ''}${yearPctVal.toFixed(2)}%)` : '—'];
       // 세후 실제 손익 계산
       let totalFee = 0, totalTax = 0;
       for (const ya of yearAccounts) {
@@ -3850,7 +3866,8 @@ function renderSummary() {
             </div>
             <div style="text-align:right;flex:none">
               <div style="font-size:11px;color:var(--text3)">수익률</div>
-              <div class="${cls}" style="font-size:20px;font-weight:700;font-family:var(--mono)">${subParts.join(' · ')}</div>
+              <div class="${signCls(yearGain)}" style="font-size:20px;font-weight:700;font-family:var(--mono)">${subParts.join(' · ')}</div>
+              ${base > 0 ? `<div style="font-size:11px;color:var(--text3)">투자금 ${fmtMan(base)}</div>` : ''}
             </div>
           </div>
         </div>
@@ -4889,7 +4906,9 @@ function renderYearAccounts() {
     list.innerHTML = '<div style="font-size:11px;color:var(--text3);padding:8px 0">종목 추가 시 계좌명을 입력하면 자동으로 나타납니다</div>';
     return;
   }
+  const now = yearNow(), priced = !pf.length || pf.some(s => px[s.id]);
   list.innerHTML = yearAccounts.map((acc, i) => {
+    const r = now.rows.get(acc.name || ''), auto = r.typed === null;
     const hasUS = pf.some(s => (s.acct || '') === acc.name && s.market === 'US');
     const fxField = hasUS ? `
       <div style="flex:1">
@@ -4899,16 +4918,18 @@ function renderYearAccounts() {
     return `
     <div style="margin-bottom:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">
       <div style="font-size:13px;font-weight:700;color:var(--text1);margin-bottom:6px">${esc(acc.name || '미지정')}${hasUS ? ' <span style="font-size:9px;font-weight:400;color:var(--up)">USD</span>' : ''}</div>
+      ${r.base > 0 ? `<div class="ya-how">${priced ? `금년 손익률 <b class="${signCls(Math.round(r.gain))}">${pctSign(r.pct)}</b> = ${wonSign(r.gain)} ÷ 투자금<br>` : ''}투자금 <b>${fmt(Math.round(r.base))}원</b>${madeOf(r.start, r.flow, auto, r.guess)}</div>` : ''}
       <div style="display:flex;gap:6px;margin-bottom:6px">
         <div style="flex:1">
-          <div style="font-size:10px;color:var(--text3);margin-bottom:2px">작년말 평가금액 (분모 기준)</div>
-          <input type="text" data-comma value="${acc.yearEndEval ? acc.yearEndEval.toLocaleString() : ''}" placeholder="예: 1,500,000,000" data-ya="${i}" data-acct="${esc(acc.name)}" data-field="yearEndEval" inputmode="numeric" style="width:100%;box-sizing:border-box;font-family:var(--mono);font-size:13px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--text1)" />
+          <div style="font-size:10px;color:var(--text3);margin-bottom:2px">작년말 평가금액</div>
+          <input type="text" data-comma value="${acc.yearEndEval ? acc.yearEndEval.toLocaleString() : ''}" placeholder="${r.guess ? '추정 ' + fmt(r.start) : '0'}" data-ya="${i}" data-acct="${esc(acc.name)}" data-field="yearEndEval" inputmode="numeric" style="width:100%;box-sizing:border-box;font-family:var(--mono);font-size:13px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--text1)" />
+          ${r.guess ? '<div style="font-size:9px;color:var(--text3);margin-top:2px">비워 두면 거래 기록으로 추정. 증권사의 작년말 금액을 넣으면 더 정확합니다</div>' : ''}
         </div>
         <div style="flex:1">
           <div style="font-size:10px;color:var(--text3);margin-bottom:2px">올해 순입출금 (입금+/출금−)</div>
-          <input type="text" data-comma value="${acc.flowAuto ? '' : acc.yearNetFlow ? acc.yearNetFlow.toLocaleString() : acc.flowAuto === false ? '0' : ''}" placeholder="${acc.flowAuto ? '자동 ' + fmtSign(flowOf(acc)) : '0'}" data-ya="${i}" data-acct="${esc(acc.name)}" data-field="yearNetFlow" inputmode="numeric" style="width:100%;box-sizing:border-box;font-family:var(--mono);font-size:13px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--text1)" />
-          ${acc.flowAuto ? '<div style="font-size:9px;color:var(--text3);margin-top:2px">비워 두면 자동: 산 금액 중 판 돈으로 모자란 만큼. 계좌에서 돈을 뺐다면 직접 넣어 주세요</div>'
-            : `<div style="font-size:9px;color:var(--accent);margin-top:2px;cursor:pointer" onclick="fillNetFlow(${i})">거래 기록으로 보면 새로 넣은 돈 ≈ ${fmtSign(moneyIn([flowRow(acc)]))}원 — 탭하여 적용</div>`}
+          <input type="text" data-comma value="${auto ? '' : r.typed.toLocaleString()}" placeholder="자동 ${fmtSign(r.calc)}" data-ya="${i}" data-acct="${esc(acc.name)}" data-field="yearNetFlow" inputmode="numeric" style="width:100%;box-sizing:border-box;font-family:var(--mono);font-size:13px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--text1)" />
+          ${auto ? '<div style="font-size:9px;color:var(--text3);margin-top:2px">비워 두면 자동: 산 금액 중 판 돈으로 모자란 만큼. 계좌에서 돈을 뺐다면 (올해 넣은 돈 − 뺀 돈)을 직접 넣어 주세요</div>'
+            : `<div style="font-size:9px;color:var(--accent);margin-top:2px;cursor:pointer" onclick="fillNetFlow(${i})">거래 기록으로 보면 새로 넣은 돈 ≈ ${fmtSign(r.calc)}원 — 탭하면 자동으로</div>`}
         </div>
       </div>
       <div style="display:flex;gap:6px;margin-bottom:6px">
@@ -4944,7 +4965,10 @@ function saveYearAccounts() {
     const ya = yearAccounts.find(a => a.name === el.dataset.acct);
     if (!ya || el.value === el.defaultValue) return;
     ya[el.dataset.field] = el.hasAttribute('data-comma') ? commaVal(el) : (parseFloat(el.value) || 0);
-    if (el.dataset.field === 'yearNetFlow' && ya.flowAuto !== undefined) ya.flowAuto = !el.value.trim();
+    if (el.dataset.field !== 'yearNetFlow') return;
+    if (ya.flowAuto !== undefined) ya.flowAuto = !el.value.trim();
+    else if (el.value.trim()) ya.flowSet = true;
+    else delete ya.flowSet;
   });
   saveYear();
   // 프리미엄 저장
