@@ -1,23 +1,3 @@
-// US 전용: 어제 KST 15:30(= 어제 06:30 UTC) 시점 이하 가장 최근 valid close 찾기
-// 미장은 KST 15:30 시점에 closed 상태 → 직전 정규/포스트마켓 마지막 체결가가 반환됨
-function findKst1530Price(timestamps, closes) {
-  if (!timestamps || !closes) return null;
-  const now = new Date();
-  const kst = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Seoul' }));
-  kst.setHours(15, 30, 0, 0);
-  kst.setDate(kst.getDate() - 1);
-  const targetUtc = Math.floor(new Date(kst.toISOString().slice(0, 10) + 'T06:30:00Z').getTime() / 1000);
-  let bestTs = -1, bestPrice = null;
-  for (let i = 0; i < timestamps.length; i++) {
-    const ts = timestamps[i], c = closes[i];
-    if (ts <= targetUtc && c != null && c > 0 && ts > bestTs) {
-      bestTs = ts;
-      bestPrice = c;
-    }
-  }
-  return bestPrice;
-}
-
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
 
@@ -46,24 +26,6 @@ export default async function handler(req, res) {
       clearTimeout(timer);
     }
   };
-
-  // US 전용: 전일 KST 15:30 기준가용 5m/5d 히스토리 — 메인 호출과 병렬 진행
-  const kst1530Promise = market === 'US' ? (async () => {
-    const histUrls = [
-      `https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=5m&range=5d&includePrePost=true`,
-      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=5m&range=5d&includePrePost=true`,
-    ];
-    for (const url of histUrls) {
-      try {
-        const r = await fetchWithTimeout(url, 8000);
-        const d = await r.json();
-        const result = d?.chart?.result?.[0];
-        const found = findKst1530Price(result?.timestamp, result?.indicators?.quote?.[0]?.close);
-        if (found) return found;
-      } catch(e) {}
-    }
-    return null;
-  })() : Promise.resolve(null);
 
   // 한국 시각 기준 세션 판단 — 네이버 응답의 marketStatus/overMarketStatus는
   // 직전 세션의 상태가 한동안 남아있어(예: 09:00 직후에도 PRE_MARKET이 OPEN으로 표시)
@@ -178,10 +140,6 @@ export default async function handler(req, res) {
         }
         console.log(`[quote] ${symbol} (${market}): $${price} (regular: $${meta.regularMarketPrice}) | marketState: ${marketState}`);
 
-        // US 종목: 전일 KST 15:30 시점 가격 (병렬 히스토리 조회 결과 await)
-        const kst1530Price = await kst1530Promise;
-        if (market === 'US') console.log(`[quote] ${symbol} kst1530Price: $${kst1530Price} (state: ${marketState})`);
-
         // KR 종목: 네이버 시간외 가격으로 덮어쓰기 (정규장 외 시간엔 yahoo가 stale)
         let finalPrice = price;
         let finalPrevClose = meta.chartPreviousClose || meta.previousClose;
@@ -207,7 +165,6 @@ export default async function handler(req, res) {
           name: finalName,
           currency: meta.currency,
           marketState,
-          ...(kst1530Price != null && { kst1530Price }),
           ...(krRegularClose != null && { krRegularClose }),
           ...(krSession != null && { krSession })
         });
