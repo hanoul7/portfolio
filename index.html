@@ -183,6 +183,7 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
   border: 1.5px solid var(--border2);
   transition: border-color 0.3s;
 }
+.acct-group, .stock-header { scroll-margin-top: calc(var(--header-h, 64px) + 8px); }
 .acct-group-header {
   display: flex;
   align-items: flex-start;
@@ -198,16 +199,25 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
   border-radius: 8px;
   display: inline-block;
 }
-.acct-head { padding: 6px 6px 8px; }
-.acct-eval { font-size: 20px; font-weight: 800; font-family: var(--mono); letter-spacing: -0.03em; color: var(--text); white-space: nowrap; overflow: hidden; }
+.acct-head { padding: 6px 6px 8px; cursor: pointer; }
+.acct-line { display: flex; align-items: center; gap: 10px; }
+.acct-btn { flex: none; border: 1px solid var(--border2); border-radius: 8px; background: none; color: var(--text2); font: 500 12px var(--sans); padding: 5px 10px; white-space: nowrap; cursor: pointer; }
+.acct-btns { display: flex; justify-content: center; gap: 8px; padding-top: 8px; }
+.acct-btns .acct-btn { padding: 6px 18px; }
+.acct-eval { flex: 1; min-width: 0; font-size: 20px; font-weight: 800; font-family: var(--mono); letter-spacing: -0.03em; color: var(--text); white-space: nowrap; overflow: hidden; }
 .acct-parts { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 2px; font-family: var(--mono); font-size: 12px; font-weight: 600; white-space: nowrap; }
 .acct-parts span { font: 400 11px var(--sans); color: var(--text3); }
-/* 접힌 계좌의 종목 줄: 이름·평가금액 / 수량·오늘 */
+/* 종목 줄: 이름·평가금액 / 수량·오늘 */
 .stock-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 10px; align-items: baseline; padding: 8px; border-top: 1px solid var(--border); border-radius: 8px; white-space: nowrap; font-family: var(--mono); cursor: pointer; }
 .stock-row > :nth-child(even) { text-align: right; }
 .stock-row:hover { background: var(--bg3); }
-.stock-row.big-up { background: rgba(16,185,129,0.12); }
-.stock-row.big-down { background: rgba(239,68,68,0.10); }
+.stock-row.big-up, .move-row.big-up { background: rgba(16,185,129,0.12); }
+.stock-row.big-down, .move-row.big-down { background: rgba(239,68,68,0.10); }
+/* 계좌별 보기에서 크게 움직인 종목 한 줄. 자리가 모자라면 현재가가 아랫줄로 밀려 가려진다 */
+.move-row { display: flex; gap: 8px; margin-top: 4px; padding: 6px 8px; border-radius: 8px; font: 600 12px/18px var(--mono); letter-spacing: -0.04em; white-space: nowrap; cursor: pointer; }
+.move-name { flex: 1; min-width: 0; height: 18px; display: flex; flex-wrap: wrap; column-gap: 6px; overflow: hidden; }
+.move-name b { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font: 600 13px/18px var(--sans); color: var(--text); }
+.move-name span { font-size: 11px; font-weight: 400; color: var(--text3); }
 .row-name { font: 600 14px var(--sans); color: var(--text); overflow: hidden; text-overflow: ellipsis; }
 .row-eval { font-size: 16px; font-weight: 700; letter-spacing: -0.03em; color: var(--text); }
 .row-qty { font-size: 14px; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
@@ -316,9 +326,10 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
 .hold-main { font-size: 18px; font-weight: 700; font-family: var(--mono); letter-spacing: -0.03em; color: var(--text); white-space: nowrap; overflow: hidden; }
 .hold-sub { font-size: 11px; font-family: var(--mono); color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .stock-header { margin-bottom: 8px; }
+.list-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; font-size: 13px; font-weight: 700; color: var(--text); white-space: nowrap; }
 .stock-bar { height: 3px; border-radius: 2px; background: var(--border); margin-top: 8px; overflow: hidden; }
 .stock-bar i { display: block; height: 100%; border-radius: 2px; background: var(--accent); opacity: 0.7; }
-/* 둘 중 하나 고르기 */
+/* 여럿 중 하나 고르기 */
 .seg { display: inline-flex; flex: none; padding: 2px; border: 1px solid var(--border2); border-radius: 10px; background: var(--bg3); cursor: default; }
 .seg button { border: none; border-radius: 8px; background: none; color: var(--text2); font: 600 12px var(--sans); padding: 6px 11px; white-space: nowrap; cursor: pointer; }
 .seg button.on { background: var(--accent); color: #fff; }
@@ -357,11 +368,9 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
 @media (min-width: 768px) {
   main { display: grid; grid-template-columns: 400px 1fr; gap: 0 24px; align-items: start; }
   .summary-row, .status-bar, .market-grid, #account-summary-area { grid-column: 1 / 2; }
-  .section-hd, .stock-list, .add-btn, .stock-header { grid-column: 2 / 3; }
-  .section-hd, .stock-header { grid-row: 1; position: relative; z-index: 1; }
-  .stock-list { grid-row: 1 / 10; margin-top: 32px; display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 10px; align-content: start; }
+  .stock-col { grid-column: 2 / 3; grid-row: 1 / 10; min-width: 0; }
+  .stock-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 10px; align-items: start; }
   .stock-card { height: fit-content; }
-  .add-btn { grid-row: 10; }
   .empty-state { grid-column: 1 / -1; }
 }
 
@@ -716,6 +725,7 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
   </div>
 
   <!-- 종목 리스트 -->
+  <div class="stock-col">
   <div class="stock-header" id="stock-header-area"></div>
 
   <div class="stock-list" id="stock-list">
@@ -728,6 +738,7 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
   <button class="add-btn" onclick="openAddModal()">
     <span style="font-size:18px">+</span> 종목 추가
   </button>
+  </div>
 
 </main>
 
@@ -3465,7 +3476,7 @@ function render() {
   dayNow = buildDay();
   renderSummary();
   renderList();
-  updateExpandAllBtn();
+  markListView();
   if (document.getElementById('today-detail-modal').classList.contains('open')) renderTodayDetail();
   refreshQuick();
 }
@@ -3588,16 +3599,10 @@ function renderList() {
       const eB = px[b.id] ? px[b.id].priceKrw * b.qty : 0;
       return eB - eA;
     });
-    // 접혀 있으면 한 종목에 두 줄씩, 펼치면 카드로 보여 준다
-    const gid = 'acct-more-' + btoa(unescape(encodeURIComponent(key))).replace(/[^a-zA-Z0-9]/g, '_');
-    const isExpanded = expandedAccts.has(gid);
-    const stocksHtml = `<div style="${isExpanded ? 'display:none' : ''}">${stocks.map(renderStockRow).join('')}</div>
-    <div id="${gid}" style="${isExpanded ? '' : 'display:none'}">${stocks.map(s => renderStockCard(s, totalEval)).join('')}</div>
-    <div style="text-align:center;padding:6px 0 0">
-      <button onclick="event.stopPropagation();toggleAcctMore('${gid}',this,${stocks.length})" style="font-size:12px;color:var(--text2);background:none;border:1px solid var(--border2);border-radius:8px;padding:6px 16px;cursor:pointer">
-        ${isExpanded ? '간단히 보기' : `종목 ${stocks.length}개 자세히`}
-      </button>
-    </div>`;
+    const id = acctBoxId(key), view = viewOf(id);
+    const btn = (to, text) => `<button class="acct-btn" onclick="event.stopPropagation();setAcctView('${id}',${to})">${text}</button>`;
+    const stocksHtml = view ? stocks.map(s => view === 2 ? renderStockCard(s, totalEval) : renderStockRow(s)).join('') + `<div class="acct-btns">${btn(0, '접기')}${view === 2 ? btn(1, '간단히') : btn(2, '자세히')}</div>`
+      : stocks.filter(moveCls).map(renderMoveRow).join('');
 
     if (!hasMultiAcct) return stocks.map(s => renderStockCard(s, totalEval)).join('');
 
@@ -3633,14 +3638,14 @@ function renderList() {
     const nameClr = nameColors[Math.abs(hash) % nameColors.length];
 
     return `
-      <div class="acct-group" style="background:${groupBg};border-color:${groupBorder}">
-        <div class="acct-head">
+      <div class="acct-group" id="${id}" style="background:${groupBg};border-color:${groupBorder}">
+        <div class="acct-head" onclick="setAcctView('${id}',${view ? 0 : 1})">
           <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">
             <div class="acct-name" style="color:${nameClr};background:${nameClr}18;cursor:pointer;flex-shrink:0" onclick="event.stopPropagation();renameAcct('${key.replace(/'/g,"\\'")}')" title="계좌명 변경">${esc(key || '미지정')}</div>
             <div style="flex:1;min-width:40px;height:4px;border-radius:2px;background:var(--border);overflow:hidden"><div style="height:100%;border-radius:2px;background:${nameClr};width:${Math.min(weight,100)}%;opacity:0.7"></div></div>
             <span style="font-size:10px;font-family:var(--mono);color:var(--text3);white-space:nowrap">${weight.toFixed(1)}%</span>
           </div>
-          <div class="acct-eval">${fmt(stat.eval)}원</div>
+          <div class="acct-line"><div class="acct-eval">${fmt(stat.eval)}원</div>${view ? btn(0, '접기 ▴') : btn(1, `종목 ${stocks.length}개 ▾`)}</div>
           <div class="acct-parts"><div><span>오늘</span> <b class="${signCls(stat.day.pnl)}">${stat.day.ready ? `${wonSign(stat.day.pnl)} (${pctSign(stat.day.pct)})` : '—'}</b></div>${yearHtml}</div>
         </div>
         ${stocksHtml}
@@ -3658,11 +3663,20 @@ function fitCardFonts() {
   }
 }
 
-// 당일 변동이 500만원 또는 10% 이상이면 바탕색으로 눈에 띄게 한다
+// 오늘 500만원 또는 10% 이상 움직인 종목은 바탕색으로 눈에 띄게 하고, 계좌별 보기에도 한 줄로 남긴다
+function moveCls(s) {
+  const p = px[s.id], day = dayNow.of.get(s.id);
+  if (!p || s.market === 'MANUAL' || !day.known || !day.pnl || Math.abs(day.pnl) < 5000000 && +Math.abs(dayPct(p)).toFixed(2) < 10) return '';
+  return day.pnl > 0 ? 'big-up' : 'big-down';
+}
+function renderMoveRow(s) {
+  const p = px[s.id], day = dayNow.of.get(s.id);
+  return `<div class="move-row ${moveCls(s)}" onclick="openStock('${s.id}')"><div class="move-name"><b>${esc(s.name || s.ticker)}</b><span>${fmtPx(p.priceLocal, s.market)}</span></div><div class="${signCls(day.pnl)}">${wonSign(day.pnl)} (${pctSign(dayPct(p))})</div></div>`;
+}
 function renderStockRow(s) {
-  const p = px[s.id], day = dayNow.of.get(s.id), pct = dayPct(p), big = day.known && (Math.abs(day.pnl) >= 5000000 || Math.abs(pct) >= 10);
+  const p = px[s.id], day = dayNow.of.get(s.id), pct = dayPct(p);
   const ev = p ? fmt(p.priceKrw * s.qty) + '원' : `<span style="font-weight:400;font-size:12px;color:var(--text3)">${refreshing ? '조회 중' : '시세 없음'}</span>`;
-  return `<div class="stock-row${big ? day.pnl > 0 ? ' big-up' : ' big-down' : ''}" onclick="openStock('${s.id}')">
+  return `<div class="stock-row ${moveCls(s)}" onclick="openStock('${s.id}')">
     <div class="row-name">${esc(s.name || s.ticker)}</div><div class="row-eval">${ev}</div>
     <div class="row-qty">${fmtQty(s.qty, s.market)}${p ? ` <span>× ${fmtPx(p.priceLocal, s.market)}</span>` : ''}</div>
     <div class="row-day ${signCls(day.pnl)}">${s.market !== 'MANUAL' && day.known ? `${wonSign(day.pnl)} (${pctSign(pct)})` : ''}</div>
@@ -3763,7 +3777,7 @@ function renderSummary() {
   const hdr = document.getElementById('stock-header-area');
   if (hdr) {
     const off = runCheck().count;
-    hdr.innerHTML = `<div style="font-size:13px;font-weight:700;color:var(--text)">보유 종목 <span style="color:var(--accent);font-family:var(--mono)">${pf.length}</span><span style="font-size:11px;color:var(--text3);font-weight:400">개</span></div>`
+    hdr.innerHTML = `<div class="list-top"><div>보유 종목 <span style="color:var(--accent);font-family:var(--mono)">${pf.length}</span><span style="font-size:11px;color:var(--text3);font-weight:400">개</span></div>${pf.some(s => s.acct) ? `<div class="seg">${['계좌별', '종목별', '자세히'].map((t, i) => `<button data-list-view="${i}" onclick="setListView(${i})">${t}</button>`).join('')}</div>` : ''}</div>`
       + (off ? `<button class="check-banner" onclick="openCheck()">⚠️ 거래 기록과 수량이 맞지 않는 곳 ${off}개 — 눌러서 확인</button>` : '');
   }
 
@@ -6854,44 +6868,37 @@ function renderChartContent() {
     </div>`;
 }
 
-const expandedAccts = new Set();
-function toggleAcctMore(id, btn, count) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  const open = el.style.display === 'none';
-  el.style.display = open ? '' : 'none';
-  el.previousElementSibling.style.display = open ? 'none' : '';
-  btn.textContent = open ? '간단히 보기' : `종목 ${count}개 자세히`;
-  if (open) expandedAccts.add(id); else expandedAccts.delete(id);
-  updateExpandAllBtn();
-  fitCardFonts();
+// 종목 목록 보기: 0 계좌별(계좌 요약만) · 1 종목별(한 종목에 두 줄) · 2 자세히(카드)
+// 고른 보기는 기억한다. 계좌 하나만 따로 펴거나 접은 것은 앱을 닫거나 보기를 다시 고르면 풀린다
+let listView = [1, 2].find(n => String(n) === localStorage.getItem('list_view')) || 0;
+const acctView = new Map();
+const acctBoxId = name => 'acct-' + Array.from(name, c => c.codePointAt(0).toString(36)).join('-');
+const viewOf = id => acctView.has(id) ? acctView.get(id) : listView;
+const allCards = () => pf.length > 0 && pf.every(s => viewOf(acctBoxId(s.acct || '')) === 2);
+function setListView(n) {
+  listView = n;
+  acctView.clear();
+  try { localStorage.setItem('list_view', n); } catch(e) {}
+  redrawList('stock-header-area');
 }
-
-function getAllAcctGids() {
-  const keys = [...new Set(pf.map(s => s.acct || ''))];
-  return keys.map(key => 'acct-more-' + btoa(unescape(encodeURIComponent(key))).replace(/[^a-zA-Z0-9]/g, '_'));
+function setAcctView(id, n) {
+  acctView.set(id, n);
+  redrawList(id);
 }
-
-function toggleExpandAll() {
-  const gids = getAllAcctGids();
-  if (gids.length === 0) return;
-  const anyCollapsed = gids.some(g => !expandedAccts.has(g));
-  if (anyCollapsed) {
-    gids.forEach(g => expandedAccts.add(g));
-  } else {
-    expandedAccts.clear();
-  }
+function redrawList(id) {
   render();
-  updateExpandAllBtn();
+  // 긴 목록을 접으면 보던 계좌가 화면 위로 지나가 버리므로 그 머리로 되돌린다
+  const el = document.getElementById(id);
+  if (el && el.getBoundingClientRect().top < document.querySelector('header').offsetHeight) el.scrollIntoView();
 }
-
-function updateExpandAllBtn() {
-  const btn = document.getElementById('toggle-all-btn');
-  if (!btn) return;
-  const gids = getAllAcctGids();
-  const allExpanded = gids.length > 0 && gids.every(g => expandedAccts.has(g));
-  btn.textContent = allExpanded ? '⊟' : '⊞';
-  btn.title = allExpanded ? '모두 접기' : '모두 펼치기';
+function toggleExpandAll() {
+  setListView(allCards() ? 0 : 2);
+}
+function markListView() {
+  for (const b of document.querySelectorAll('[data-list-view]')) b.classList.toggle('on', +b.dataset.listView === listView);
+  const btn = document.getElementById('toggle-all-btn'), all = allCards();
+  btn.textContent = all ? '⊟' : '⊞';
+  btn.title = all ? '모두 접기' : '모두 펼치기';
 }
 
 async function renameAcct(oldName) {
