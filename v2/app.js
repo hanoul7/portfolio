@@ -14,6 +14,13 @@
   const SETTINGS_KEY = 'v2_settings';
   const settings = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
   const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  // 한국투자증권 API는 더 쓰지 않는다 — 이 기기에 남아 있는 키를 지운다 (할 일 안내는 v1 첫 화면에서)
+  {
+    const old = ['kis_key', 'kis_secret', 'kis_token', 'kis_token_exp'];
+    if (settings.kisKey || settings.kisSecret || old.some(k => localStorage.getItem(k))) localStorage.setItem('kis_gone', '1');
+    old.forEach(k => localStorage.removeItem(k));
+    if ('kisKey' in settings || 'kisSecret' in settings) { delete settings.kisKey; delete settings.kisSecret; saveSettings(); }
+  }
 
   // ── 파생 계산 ──
   function enrich() {
@@ -139,7 +146,7 @@
     const badge = isUS ? '<span class="badge us">US</span>' : (p.market === 'KR' ? '<span class="badge kr">KR</span>' : `<span class="badge etc">${esc(p.market)}</span>`);
     const curLocal = q && q.price > 0 ? q.price : null;
     const fmtLocal = v => isUS ? '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : fmt(v);
-    const stateTxt = q ? ({ PRE: '장전', POST: '장후', REGULAR: '', CLOSED: '' }[q.state] || '') : '';
+    const stateTxt = q ? ({ PRE: '프리마켓', POST: '애프터마켓', NIGHT: '주간거래' }[q.state] || '') : '';
     const stale = q && q.stale ? '지연' : (!q ? '시세없음' : '');
     const chg = p.chgPct != null
       ? `<span class="s-chg ${cls(p.chgPct)}">${fmtPct(p.chgPct)}</span>`
@@ -378,7 +385,6 @@
     const data = {
       portfolio: JSON.parse(localStorage.getItem('pf_kis') || '[]'),
       yearAccounts: JSON.parse(localStorage.getItem('year_accounts') || '[]'),
-      appKey: localStorage.getItem('kis_key') || '', appSecret: localStorage.getItem('kis_secret') || '',
     };
     previewImport(data);
   }
@@ -433,7 +439,6 @@
     });
     const r = Ledger.addEvents(allEvts);
     if (!r.ok) { alert('가져오기 실패:\n' + r.errors.map(e => e.msg).join('\n')); return; }
-    if (pendingImport.data.appKey) { settings.kisKey = pendingImport.data.appKey; settings.kisSecret = pendingImport.data.appSecret; }
     // 작년말 총자산 → 연간 정산 기준값, 올해 순입출금 → 분모 플로우 (연중 중간 시점 가정)
     if (pendingImport.baselineTotal > 0 && typeof Snapshots !== 'undefined') {
       Snapshots.setBaseline(`${YEAR - 1}-12-31`, pendingImport.baselineTotal);
@@ -482,12 +487,6 @@
           <button class="btn btn-ghost btn-sm" onclick="App.delFlow(${i})">✕</button></div>`).join('')}
       </div>
 
-      <div style="border-top:1px solid var(--border);margin:14px 0 0;padding-top:12px">
-        <div class="field"><div class="f-label">KIS 앱키 (선택 — 향후 시세·연동용)</div>
-          <input id="set-key" value="${esc(settings.kisKey || '')}" /></div>
-        <div class="field"><div class="f-label">KIS 시크릿</div>
-          <input id="set-secret" type="password" value="${esc(settings.kisSecret || '')}" /></div>
-      </div>
       <button class="btn btn-primary" style="width:100%;margin-top:4px" onclick="App.saveSettingsForm()">저장</button>`;
   }
   function closeSettings() { $('settings-overlay').classList.remove('open'); }
@@ -506,9 +505,6 @@
     openSettings();
   }
   function saveSettingsForm() {
-    settings.kisKey = $('set-key').value.trim();
-    settings.kisSecret = $('set-secret').value.trim();
-    saveSettings();
     const blTotal = parseFloat(String($('bl-total').value).replace(/,/g, ''));
     const blDate = $('bl-date').value;
     if (blDate && Number.isFinite(blTotal) && blTotal > 0 && typeof Snapshots !== 'undefined') {
