@@ -198,12 +198,13 @@ async function yahoo(symbol, kind) {
     // 장이 열릴 시각에서 30분이 지났는데 오늘 체결이 하나도 없으면 휴장일이다
     if (state === 'REGULAR' && kind !== 'FX' && kind !== 'IDX' && now > tp.regular.start + 1800 && dayOf(seen) !== dayOf(now)) state = 'CLOSED';
     const extended = state !== 'REGULAR' && last >= 0;   // 정규장이 아니면 시간외를 포함한 마지막 봉
+    // 오늘 봉이 하나도 없으면(프리마켓이 막 열림) 등락은 새 장의 것이다
+    const day = last < 0 && tp?.regular ? dayOf(tp.regular.start) : seen ? dayOf(seen) : '';
+    // HTS 기준: 직전 정규장 종가. 프리마켓 동안 야후의 chartPreviousClose는 아직 그 전 장의 종가이므로, 새 장에 정규장 체결이 없으면 마지막 정규장 종가를 쓴다
+    const fresh = (kind === 'US' || kind === 'KR') && at > 0 && day > dayOf(at);
     return {
       price: extended ? closes[last] : meta.regularMarketPrice, at: extended ? ts[last] : at,
-      // HTS 기준: 직전 정규장 종가. 정규장 중·장외 모두 chartPreviousClose가 그 값.
-      prevClose: meta.chartPreviousClose || meta.previousClose || null,
-      // 오늘 봉이 하나도 없으면(프리마켓이 막 열림) 등락은 새 장의 것이다
-      day: last < 0 && tp?.regular ? dayOf(tp.regular.start) : seen ? dayOf(seen) : '',
+      prevClose: (fresh ? meta.regularMarketPrice : meta.chartPreviousClose || meta.previousClose) || null, day,
       regularClose: meta.regularMarketPrice,
       name: meta.longName || meta.shortName || null,
       state: kind === 'FX' || kind === 'IDX' ? kind : state,
