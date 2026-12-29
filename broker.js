@@ -1,6 +1,461 @@
 // 증권사 파일(거래내역·잔고) 넣기. 📔 일지에서 '증권사 파일 올리기'를 누르면 불러온다
 const broker = (() => {
 'use strict';
+// ── 1. PDF 읽기 ──
+// PDF에는 표가 없고 글자와 선이 놓인 자리만 있다. pdf.js로 그 자리를 꺼내 표를 되살린다 (쓸 때만 pdf/ 폴더에서 불러온다).
+// 칸은 세로선이나 위아래로 이어지는 빈 틈으로, 줄은 가로선이나 줄 간격으로 나눈다. 나누는 방법이 여럿이면 모두 만들어 두고(ways)
+// '수량×단가=금액'이 가장 많이 맞는 것을 understand가 고른다. 비밀번호는 여기서 여는 데만 쓰고 어디에도 남기지 않는다
+let pdfLib = null;
+const loadPdf = () => pdfLib = pdfLib || import(new URL('pdf/pdf.js', document.baseURI).href).then(lib => { lib.GlobalWorkerOptions.workerSrc = new URL('pdf/worker.js', document.baseURI).href; return lib; })
+  .catch(() => { pdfLib = null; throw fail('PDF를 읽는 부품을 받지 못했습니다. 인터넷 연결을 확인하고, 새로고침한 뒤 다시 골라 주세요. 계속 안 되면 브라우저를 새 버전으로 바꿔 주세요'); });
+
+async function readPdf(b, passes = [], tell = () => {}) {
+  const lib = await loadPdf(), worker = new lib.PDFWorker();
+  try {
+    let doc = null, err = null;
+    for (const password of ['', ...passes]) {
+      const task = lib.getDocument({ data: b.slice(), password, worker, cMapUrl: new URL('pdf/cmaps/', document.baseURI).href, cMapPacked: true, maxImageSize: 4096, disableFontFace: true, useSystemFonts: false, useWasm: false, isOffscreenCanvasSupported: false, isImageDecoderSupported: false, verbosity: 0 });
+      try { doc = await task.promise; break; } catch(e) { err = e; task.destroy().catch(() => {}); if (e.name !== 'PasswordException') break; }
+    }
+    if (!doc) throw err.name === 'PasswordException' ? Object.assign(fail(passes.length ? '비밀번호가 맞지 않습니다' : '비밀번호가 걸린 PDF입니다'), { locked: true }) : fail(/encrypt|security handler/i.test(err.message) ? '이 PDF의 잠금 방식은 열 수 없습니다. 증권사 화면에서 엑셀이나 CSV로 저장해 주세요' : 'PDF를 열지 못했습니다. 파일이 깨지지 않았는지 확인해 주세요');
+    if (doc.numPages > 2000) throw fail('쪽수가 너무 많습니다. 기간을 나눠 받아 주세요');
+    const pages = [];
+    for (let n = 1; n <= doc.numPages; n++) { if (n % 5 === 1 && doc.numPages > 5) tell(n, doc.numPages); const page = await doc.getPage(n); pages.push(await marksOf(page, lib.OPS)); page.cleanup(); }
+    return pdfTables(pages);
+  } finally { worker.destroy(); }
+}
+
+// ── 글자와 선의 자리 ── 왼쪽 위가 0이고 아래로 갈수록 커진다
+const times = (a, b) => [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]];
+const spot = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+async function marksOf(page, OPS) {
+  const { fnArray, argsArray } = await page.getOperatorList(), view = page.getViewport({ scale: 1 }), ids = new Set(), START = [1, 0, 0, 1, 0, 0];
+  fnArray.forEach((f, i) => { if (f === OPS.setFont) ids.add(argsArray[i][0]); else if (f === OPS.setGState) for (const [k, v] of argsArray[i][0]) if (k === 'Font') ids.add(v[0]); });
+  const fonts = new Map(await Promise.all([...ids].map(id => Promise.race([new Promise(ok => page.commonObjs.get(id, f => ok([id, f]))), new Promise(ok => setTimeout(ok, 8000, [id, null]))]))));
+  const glyphs = [], segs = [], stack = [], strokes = new Set([OPS.stroke, OPS.closeStroke, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]), images = new Set([OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject, OPS.paintSolidColorImageMask]);
+  let s = { m: view.transform, tm: START, x: 0, y: 0, lx: 0, ly: 0, size: 0, dir: 1, unit: 0.001, tall: false, cs: 0, ws: 0, hs: 1, lead: 0, rise: 0, clip: [0, 0, view.width, view.height] };
+  let block = 0, cutting = false;
+  const push = () => stack.push({ ...s }), pop = () => { if (stack.length) s = stack.pop(); }, move = (x, y) => { s.x = s.lx += x; s.y = s.ly += y; };
+  const font = (id, size) => { const f = fonts.get(id) || {}; Object.assign(s, { size: Math.abs(size), dir: size < 0 ? -1 : 1, unit: (f.fontMatrix || [0.001])[0], tall: !!f.vertical }); };
+  // 보이는 범위 (칸보다 긴 글을 칸에 맞춰 잘라 보이게 하는 문서가 많다)
+  const clip = box => { if (!box || !box.every(Number.isFinite)) return; const p = [[0, 1], [2, 1], [0, 3], [2, 3]].map(([i, j]) => spot(s.m, box[i], box[j])), xs = p.map(q => q[0]), ys = p.map(q => q[1]); s.clip = [Math.max(s.clip[0], Math.min(...xs)), Math.max(s.clip[1], Math.min(...ys)), Math.min(s.clip[2], Math.max(...xs)), Math.min(s.clip[3], Math.max(...ys))]; };
+  // 채운 네모가 가늘면 선 하나로, 넓으면 (칸의 바탕색) 네 변으로 본다
+  const box = (x, y, x2, y2) => { const w = x2 - x, h = y2 - y; if (w <= 2.5 || h <= 2.5) segs.push(w < h ? [(x + x2) / 2, y, (x + x2) / 2, y2] : [x, (y + y2) / 2, x2, (y + y2) / 2]); else segs.push([x, y, x2, y], [x, y2, x2, y2], [x, y, x, y2], [x2, y, x2, y2]); };
+  const shape = (pts, round, stroke) => {
+    const p = pts.map(q => spot(s.m, q[0], q[1])), xs = p.map(q => q[0]), ys = p.map(q => q[1]), x = Math.min(...xs), x2 = Math.max(...xs), y = Math.min(...ys), y2 = Math.max(...ys);
+    if (!round && !stroke && p.every(q => Math.min(q[0] - x, x2 - q[0]) < 0.6 && Math.min(q[1] - y, y2 - q[1]) < 0.6)) box(x, y, x2, y2);
+    else if (stroke) for (let i = 1; i < p.length; i++) if (!pts[i][2]) segs.push([...p[i - 1], ...p[i]]);
+  };
+  for (let i = 0; i < fnArray.length; i++) {
+    const a = argsArray[i];
+    switch (fnArray[i]) {
+      case OPS.save: push(); break;
+      case OPS.restore: case OPS.paintFormXObjectEnd: case OPS.endAnnotation: pop(); break;
+      case OPS.transform: s.m = times(s.m, a); break;
+      case OPS.paintFormXObjectBegin: push(); if (a[0]) s.m = times(s.m, a[0]); if (a[1]) clip([...a[1]]); break;
+      case OPS.clip: case OPS.eoClip: cutting = true; break;
+      case OPS.beginAnnotation: push(); s.m = times(times(view.transform, a[2]), a[3]); break;
+      case OPS.beginText: block = i; Object.assign(s, { tm: START, x: 0, y: 0, lx: 0, ly: 0 }); break;
+      case OPS.setTextMatrix: Object.assign(s, { tm: a[0], x: 0, y: 0, lx: 0, ly: 0 }); break;
+      case OPS.moveText: move(a[0], a[1]); break;
+      case OPS.setLeadingMoveText: s.lead = a[1]; move(a[0], a[1]); break;
+      case OPS.setLeading: s.lead = -a[0]; break;
+      case OPS.nextLine: move(0, s.lead); break;
+      case OPS.setCharSpacing: s.cs = a[0]; break;
+      case OPS.setWordSpacing: s.ws = a[0]; break;
+      case OPS.setHScale: s.hs = a[0] / 100; break;
+      case OPS.setTextRise: s.rise = a[0]; break;
+      case OPS.setFont: font(a[0], a[1]); break;
+      case OPS.setGState: for (const [k, v] of a[0]) if (k === 'Font') font(v[0], v[1]); break;
+      case OPS.showText: {
+        const m = times(s.m, s.tm), hs = s.hs * s.dir, wide = s.size * s.unit, h = Math.hypot(m[2], m[3]) * s.size, way = [Math.sign(hs) * m[0], Math.sign(hs) * m[1]], len = Math.hypot(...way) || 1;
+        const turn = Math.abs(way[1]) < 0.05 * len ? (way[0] > 0 ? 0 : 2) : Math.abs(way[0]) < 0.05 * len ? (way[1] > 0 ? 1 : 3) : -1;   // 글자가 누운 방향. 비스듬한 글자(워터마크)는 -1
+        let x = 0;
+        for (const g of a[0]) {
+          if (typeof g === 'number') { x -= g * s.size / 1000; continue; }
+          const w = g.width * wide, [gx, gy] = spot(m, s.x + x * hs, s.y + s.rise);
+          if (turn >= 0 && !s.tall && g.unicode && h > 1) glyphs.push({ t: g.unicode, x: gx, y: gy, w: Math.abs(w * hs) * len, h, turn, k: i, b: block, clip: s.clip });
+          x += w + ((g.isSpace ? s.ws : 0) + s.cs) * s.dir;
+        }
+        s.x += x * hs;
+        break;
+      }
+      case OPS.constructPath: {
+        const [op, [d], size] = a, stroke = strokes.has(op);
+        if (cutting) { cutting = false; if (size) clip([...size]); }
+        if (!d || op === OPS.endPath) break;
+        let pts = [], round = false;
+        const flush = () => { if (pts.length > 1) shape(pts, round, stroke); pts = []; round = false; };
+        for (let j = 0; j < d.length;) {
+          const c = d[j++];
+          if (c === 0) { flush(); pts.push([d[j], d[j + 1]]); j += 2; }
+          else if (c === 1) { pts.push([d[j], d[j + 1]]); j += 2; }
+          else if (c === 4) { if (pts.length) pts.push([...pts[0].slice(0, 2)]); }
+          else { const k = c === 2 ? 4 : 2; pts.push([d[j + k], d[j + k + 1], true]); round = true; j += k + 2; }
+        }
+        flush();
+        break;
+      }
+      default: if (images.has(fnArray[i])) { const p = [spot(s.m, 0, 0), spot(s.m, 1, 1)], x = p.map(q => q[0]).sort((a, b) => a - b), y = p.map(q => q[1]).sort((a, b) => a - b); if (x[1] - x[0] <= 2.5 || y[1] - y[0] <= 2.5) box(x[0], y[0], x[1], y[1]); }
+    }
+  }
+  return upright(glyphs, segs, view.width, view.height);
+}
+// 쪽이 옆으로 누워 있으면 글자가 가장 많이 향한 쪽으로 돌려 세운다
+function upright(glyphs, segs, W, H) {
+  const n = [0, 0, 0, 0];
+  for (const g of glyphs) n[g.turn]++;
+  const q = n.indexOf(Math.max(...n)), spin = [(x, y) => [x, y], (x, y) => [y, W - x], (x, y) => [W - x, H - y], (x, y) => [H - y, x]][q], hs = [], vs = [];
+  for (const [x, y, x2, y2] of segs.map(([a, b, c, d]) => [...spin(a, b), ...spin(c, d)])) {
+    const w = Math.abs(x - x2), h = Math.abs(y - y2);   // 점선은 점 하나하나가 따로 그려져 있어 가로·세로 양쪽으로 이어 본다
+    if (h < 1) hs.push({ p: (y + y2) / 2, a: Math.min(x, x2), b: Math.max(x, x2) });
+    if (w < 1 || (w < 2.5 && h < 2.5)) vs.push({ p: (x + x2) / 2, a: Math.min(y, y2), b: Math.max(y, y2) });
+  }
+  const near = g => g.b + '/' + Math.round(g.y), all = glyphs.filter(g => g.turn === q).map(g => {
+    const [x, y] = spin(g.x, g.y), [a, b] = [spin(g.clip[0], g.clip[1]), spin(g.clip[2], g.clip[3])], x1 = Math.min(a[0], b[0]), x2 = Math.max(a[0], b[0]), c = x + g.w / 2, up = y - g.h * 0.3;
+    return { t: g.t, x, y, w: c > x1 && c < x2 ? Math.min(g.w, x2 - x) : g.w, h: g.h, k: g.k, b: g.b, x0: x, hid: up < Math.min(a[1], b[1]) - 0.2 * g.h || up > Math.max(a[1], b[1]) + 0.2 * g.h, edge: c < x1 - 0.1 * g.h ? x1 : c > x2 + 0.1 * g.h ? x2 : null };
+  });
+  // 칸 끝에서 잘려 보이지 않는 글자는, 같은 글의 다른 글자가 보이면 칸 끝에 붙여 두고 (이름을 온전히 읽는다) 모두 가려졌으면 뺀다
+  const seen = new Set(all.filter(g => !g.hid && g.edge === null).map(near)), shown = all.filter(g => !g.hid && (g.edge === null || seen.has(near(g)))), use = shown.length > all.length * 0.6 ? shown : all.map(g => ({ ...g, edge: null }));
+  return { glyphs: use.map(({ hid, edge, ...g }) => edge === null ? g : { ...g, x: edge, w: 0, w0: g.w, cut: true }), hs: bars(hs), vs: bars(vs), W: q % 2 ? H : W, H: q % 2 ? W : H };
+}
+// 같은 자리의 선을 하나로 모으고, 끊어 그린 것은 잇는다
+function bars(list) {
+  const out = [];
+  let group = [];
+  const flush = () => {
+    if (!group.length) return;
+    const p = total(group, s => s.p) / group.length;
+    let now = null;
+    for (const s of group.sort((x, y) => x.a - y.a)) if (now && s.a <= now.b + 3) now.b = Math.max(now.b, s.b); else out.push(now = { p, a: s.a, b: s.b });
+    group = [];
+  };
+  for (const s of list.sort((x, y) => x.p - y.p)) { if (group.length && s.p - group[0].p > 1.6) flush(); group.push(s); }
+  flush();
+  return out.filter(s => s.b - s.a > 5);
+}
+
+// ── 글자 → 낱말 → 줄 ──
+const EM = 0.6;   // 글자 크기의 이만큼 넘게 벌어지면 다른 칸일 수 있다고 본다
+const mid = l => l.sort((a, b) => a - b)[l.length >> 1] || 0;
+function linesOf(pg, page, loose) {
+  const lines = [];
+  for (const g of pg.glyphs) {
+    const l = lines.slice(-5).find(l => Math.abs(l.y - g.y) < 0.4 * Math.min(l.h, g.h) && Math.max(l.h, g.h) < 2 * Math.min(l.h, g.h));
+    if (/^[\s\u200b\ufeff\u2500-\u257f]*$/.test(g.t)) { if (l) l.sp.push(g); continue; }
+    if (l) l.g.push(g); else lines.push({ page, pg, y: g.y, h: g.h, g: [g], sp: [] });
+  }
+  for (const l of lines) {
+    const mark = l.y - l.h * 0.3;
+    l.cuts = pg.vs.filter(v => v.a <= mark && v.b >= mark).map(v => v.p);
+    l.words = [];
+    // 굵게 보이려고 같은 글자를 겹쳐 찍은 것은 하나만 둔다
+    const list = l.g.sort((a, b) => a.x - b.x).filter((g, i, a) => g.cut || !a.slice(Math.max(0, i - 3), i).some(o => o.t === g.t && Math.abs(o.x - g.x) < 0.15 * g.h)), over = (a, b) => a.k !== b.k && a.x + a.w - b.x > 0.4 * Math.min(a.w, b.w);
+    // 칸보다 긴 글이 옆 칸의 글 위에 겹쳐 있으면 글자가 뒤섞인다. 따로 찍은 글끼리 나눠 읽는다
+    if (list.some((g, i) => i && over(list[i - 1], g))) { const from = new Map(); for (const g of list) if (!from.has(g.k)) from.set(g.k, g.x); list.sort((a, b) => from.get(a.k) - from.get(b.k) || a.k - b.k || a.x - b.x); }
+    let w = null, last = null;
+    const right = g => g.cut && g.x0 + g.w0 / 2 > g.x;   // 칸의 오른쪽 끝에서 잘려 보이지 않는 글자
+    for (const g of list) {
+      if (w && right(g)) w.x2 = Math.max(w.x, Math.min(w.x2, g.x));
+      if (last && g.cut && last.b === g.b) { w.t += (g.x0 - last.x0 - (last.w0 || last.w) > loose * l.h ? ' ' : '') + g.t; w.g.push(last = g); continue; }
+      const from = last && last.x + last.w / 2, to = g.x + g.w / 2;   // 칸보다 긴 글이 세로선을 넘어간 것은 한 낱말로 둔다
+      if (!w || (right(last) && !g.cut && last.b !== g.b) || g.x - w.x2 > loose * l.h || over(last, g) || ((last.k !== g.k || g.x - w.x2 > 0.1 * l.h) && l.cuts.some(c => c > from && c < to))) l.words.push(w = { x: g.x, x2: g.x, g: [], t: '' });
+      w.g.push(last = g); w.x2 = Math.max(w.x2, g.x + g.w); w.t += g.t;
+    }
+    for (const w of l.words) Object.assign(w, { t: w.t.normalize('NFC').replace(/[\uff01-\uff5e]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0)), c: (w.x + w.x2) / 2, k: w.g[0].k, z: w.g[w.g.length - 1].k, full: right(w.g[w.g.length - 1]), g: null });
+    l.words.sort((a, b) => a.x - b.x);
+    // 앞 낱말과 띄어쓰기 하나로 떨어진 것인지 (빈칸의 폭이 글자만 한 글꼴도 있다)
+    l.words.forEach((w, i) => { const p = l.words[i - 1], gap = p ? w.x - p.x2 : Infinity; w.near = !(p && p.full && w.x > p.x2) && (gap <= EM * l.h || (gap < 1.3 * l.h && p.z === w.k && l.sp.filter(s => s.k === w.k && s.x > p.x2 - 0.1 * l.h && s.x < w.x).length === 1)); });
+    delete l.g; delete l.sp;
+  }
+  // 표 위에 크게 찍힌 글('사본' 같은 워터마크)은 뺀다: 작은 글로 된 줄과 겹쳐 있는 두 배 넘게 큰 글
+  const row = l => [l.words[0].x, l.words[l.words.length - 1].x2];
+  return lines.filter(l => !lines.some(o => o.h * 2 < l.h && o.y > l.y - l.h && o.y < l.y + 0.2 * l.h && apart(row(o), row(l)) < 0));
+}
+// 띄어쓰기로만 떨어진 낱말들을 한 덩어리로 묶고, 어떤 줄인지 본다
+function sortLines(lines) {
+  // 칸의 글을 띄어쓰기까지 통째로 찍는 문서인지 → 그렇다면 따로 찍은 글은 다른 칸이다. (한 줄을 통째로 찍는 문서는 넓은 틈도 함께 찍는다)
+  const pairs = list => list.flatMap(l => l.words.slice(1).map((w, i) => ({ near: w.near, one: l.words[i].z === w.k }))), tight = pairs(lines).filter(p => p.near), rows = pairs(lines.filter(l => l.words.filter(w => num(w.t) !== null).length > 1));
+  const whole = tight.filter(p => p.one).length > Math.max(2, tight.length * 0.05) && rows.filter(p => p.one && !p.near).length <= rows.length * 0.02;
+  for (const l of lines) {
+    l.runs = [];
+    for (const w of l.words) {
+      const r = l.runs[l.runs.length - 1];
+      if (r && w.near && (!whole || r.z === w.k) && (whole || !l.cuts.some(c => c > r.x2 - 0.5 && c < w.x + 0.5))) Object.assign(r, { t: r.t + ' ' + w.t, x2: w.x2, z: w.z }); else l.runs.push({ ...w });
+      w.part = whole ? l.runs[l.runs.length - 1] : w;
+    }
+    l.parts = whole ? l.runs : l.words;
+    const nums = l.words.filter(w => num(w.t) !== null).length;
+    l.text = l.words.map(w => w.t).join(' ');
+    l.dated = l.runs.some(r => dayOf(r.t)) || l.words.some(w => dayOf(w.t));
+    const foot = PAGE_NO.test(l.text);
+    l.data = !foot && l.runs.length > 2 && nums + l.dated > 1;
+    l.rich = l.data || (!foot && l.dated && nums > 1);
+    const heads = new Set([...l.runs, ...l.words].map(r => roleOf(r.t)).filter(Boolean)).size, known = new Set(flat(l.text).match(HEAD_WORD) || []).size;
+    l.info = isInfo(l.runs.map(r => r.t));
+    l.head = l.runs.length > 2 && nums < 2 && !l.dated && Math.max(heads, known) > 2 && !l.info;
+  }
+  return whole;
+}
+const PAGE_NO = /(^|[^\d.,/])\d{1,4}\s*(\/|of)\s*\d{1,4}\s*(쪽|페이지|pages?)?\s*[)\]]?$/i;   // '1 / 5', 'Page 1 of 5'
+const HEAD_WORD = /(거래|체결|매매|주문|결제|수도|처리|입고|출고|매수|매도)?(일자|일시|날짜|시간|시각)|종목|상품명|증권명|수량|좌수|주수|단가|체결가|현재가|금액|대금|수수료|제비용|세금|세액|거래세|소득세|잔고|잔액|예수금|구분|적요|내용|통화|환율|손익|수익률|평가|date|name|symbol|code|qty|quantity|price|amount|balance|fee|tax|currency|side/g;
+
+// ── 줄 → 표 ── 제목 줄이 같은 표가 쪽마다 이어지면 하나로 잇는다
+function pdfTables(pages) {
+  const all = pages.flatMap(p => p.glyphs).filter(g => g.t.trim());
+  if (!all.length) throw fail('글자가 없는 PDF입니다 (사진으로 된 문서). 증권사 화면에서 엑셀이나 CSV로 저장해 주세요');
+  if (all.filter(g => /[가-힣ㄱ-ㅎ\d!-~\u00a0-\u00ff\u2010-\u22ff\u3000-\u33ff\uff00-\uffef]/.test(g.t)).length < all.length * 0.7) throw fail('글자를 꺼낼 수 없게 만든 PDF입니다. 증권사 화면에서 엑셀이나 CSV로 저장해 주세요');
+  // 글자 사이를 벌려 쓴 문서는 그 간격만큼 더 벌어져야 다른 낱말이다
+  const gaps = [];
+  for (const p of pages) { p.glyphs.sort((a, b) => a.y - b.y || a.x - b.x); p.glyphs.slice(0, 3000).forEach((g, i, l) => { const n = l[i + 1]; if (n && n.y === g.y && g.t.trim() && n.t.trim()) { const d = (n.x - g.x - g.w) / g.h; if (d > -0.3 && d < EM) gaps.push(d); } }); }
+  // 한 칸의 글을 한꺼번에 찍는 단위: 명령 하나, 글자마다 명령을 따로 쓰는 문서는 글 묶음 하나
+  const per = k => all.length / new Set(pages.flatMap((p, i) => p.glyphs.map(g => i + '/' + g[k]))).size;
+  if (per('k') < 2.5) for (const p of pages) for (const g of p.glyphs) g.k = g.b;
+  const loose = Math.max(0.15, Math.min(0.45, mid(gaps) + 0.15)), lines = pages.flatMap((p, i) => linesOf(p, i, loose));
+  const whole = sortLines(lines);
+  markHeads(lines);
+  markNotes(lines);
+  const blocks = [];
+  let cur = null, cap = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (!l.head) { (cur ? cur.lines : cap).push(l); continue; }
+    const group = l.head, text = flat(group.map(x => x.text).join('')).replace(/[^\p{L}]/gu, '');
+    i += group.length - 1;
+    const same = cur && (cur.text === text || (Math.min(cur.text.length, text.length) > 0.8 * Math.max(cur.text.length, text.length) && (cur.text.includes(text) || text.includes(cur.text))));
+    if (same && !shifted(cur.head, group)) { cur.lines.push(...group); continue; }
+    if (cur) { const k = cur.lines.findLastIndex(x => x.data || x.head); cap = cur.lines.splice(k + 1); }
+    blocks.push(cur = { text, cap, head: group, lines: [...group], more: same, whole });
+    cap = [];
+  }
+  if (!cur) blocks.push({ text: '', cap: [], head: [], lines: cap, whole });
+  const real = blocks.filter(b => b.lines.some(l => l.data)), out = [];
+  for (const b of real.length ? real : blocks.slice(-1)) {
+    const ways = waysOf(b), last = out[out.length - 1], cap = capRows(b.cap), names = w => flat(w.rows.slice(0, w.heads).map(r => r.join('|')).join('/'));
+    // 제목은 같은데 칸의 자리가 달라진 쪽: 칸을 따로 나눈 뒤에 이어 붙인다
+    if (b.more && last && [...last.ways].every(([k, w]) => { const n = ways.get(k); return n && n.rows[0].length === w.rows[0].length && names(n) === names(w); })) {
+      for (const [k, w] of last.ways) { const n = ways.get(k), fill = Array(Math.max(0, w.rows[0].length - 1)).fill(''); w.rows.push(...cap.map(r => [...fill, r.join(' ')]), ...n.rows.slice(n.heads)); }
+    } else out.push({ page: b.lines[0].page + 1, cap, ways });
+  }
+  return out.map(t => {
+    const seen = new Set(), ways = [...t.ways.values()].map(w => [...t.cap, ...w.rows]).filter(rows => { const id = JSON.stringify(rows), old = seen.has(id); seen.add(id); return !old; });
+    return { name: out.length > 1 ? `${t.page}쪽` : '', rows: ways[0], ways };
+  });
+}
+// 제목 낱말들의 가로 자리가 앞의 제목과 달라졌는지
+const shifted = (a, b) => { const x = a.flatMap(l => l.words.map(w => w.x)), y = b.flatMap(l => l.words.map(w => w.x)); return x.length === y.length && x.filter((v, i) => Math.abs(v - y[i]) > 0.5 * a[0].h).length > x.length * 0.1; };
+const close = (a, b, n) => !!a && !!b && a.page === b.page && b.y - a.y < n * a.h;
+// 제목이 여러 줄이면 함께 묶는다 (칸 안에서 줄이 바뀐 제목, 묶음 제목, 한 거래를 두 줄로 적는 표)
+function markHeads(lines) {
+  const plain = x => !x.dated && !x.data && !x.info && !/\d/.test(x.text) && x.runs.every(r => r.t.length < 13), split = (a, b) => a.pg.hs.some(s => s.p > a.y && s.p < b.y - b.h * 0.5 && s.b - s.a > a.pg.W * 0.3);
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].head) continue;
+    let a = i, z = i;
+    for (let k = i + 1; k < lines.length && k - z < 4 && (lines[k].head ? close(lines[k - 1], lines[k], 3) : plain(lines[k]) && close(lines[k - 1], lines[k], 1.7)); k++) if (lines[k].head) z = k;
+    while (a > i - 3 && close(lines[a - 1], lines[a], 2.4) && !lines[a - 1].head && plain(lines[a - 1]) && (lines[a - 1].runs.length > 1 || close(lines[a - 1], lines[a], 0.8))) a--;
+    while (close(lines[z], lines[z + 1], 1.5) && plain(lines[z + 1]) && (close(lines[z], lines[z + 1], 0.8) || (lines[z + 1].runs.length > 1 && !split(lines[z], lines[z + 1])))) z++;
+    const group = lines.slice(a, z + 1);
+    group.forEach(x => { x.head = group; });
+    i = z;
+  }
+}
+// 표에서 떨어져 있는 줄(쪽의 머리글·바닥글, 안내문)을 표시하고, 쪽마다 같은 자리에 되풀이되는 것은 뺀다
+function markNotes(lines) {
+  const mask = l => /계좌/.test(l.text) ? flat(l.text) : flat(l.text).replace(/\d+/g, '#'), pages = [...groupBy(lines, l => l.page).values()], inside = l => l.head || l.data;
+  // 거래처럼 보이는 줄(rich)은 쪽수 말고는 글자까지 똑같아야 되풀이로 본다. 같은 종목의 거래가 쪽마다 같은 자리에 올 수 있다
+  const exact = l => l.words.map(w => /^\d{1,4}$/.test(w.t) ? '#' : w.t).join(' '), same = (l, other) => !!other && other.some(o => Math.abs(o.y - l.y) < 2 && (l.rich || o.rich ? exact(o) === exact(l) : mask(o) === mask(l)));
+  const steps = pages.flatMap(p => p.slice(1).flatMap((l, i) => inside(l) && inside(p[i]) ? [l.y - p[i].y] : [])).sort((a, b) => a - b), step = steps[Math.floor(steps.length * 0.9)] || 0;   // 거래와 거래 사이의 간격 (한 거래가 여러 줄이면 그 안의 간격은 더 좁다)
+  pages.forEach((mine, n) => {
+    const far = 1.6 * Math.max(step, 1.3 * mine[0].h), next = [pages[n - 1], pages[n + 1]];
+    // 날짜나 쪽수가 적힌 머리글·바닥글은 거래처럼 보인다. 맨 위나 맨 아래에 떨어져 있고 옆 쪽의 같은 자리에도 있으면 거래가 아니다
+    for (const list of [mine, [...mine].reverse()]) {
+      const k = list.findIndex((l, i) => i && Math.abs(l.y - list[i - 1].y) > far), edge = list.slice(0, Math.max(k, 0));
+      if (edge.length < 5 && !edge.some(l => l.head) && edge.every(l => next.some(o => same(l, o)))) edge.forEach(l => { l.note = true; l.data = l.rich = false; });
+    }
+    const a = mine.findIndex(inside), z = mine.findLastIndex(inside);
+    if (a < 0) { mine.forEach(l => { l.note = true; }); return; }
+    for (let i = a - 1, l = mine[a]; i >= 0; i--) { if (l.head || l.note || l.y - mine[i].y > far) mine[i].note = true; l = mine[i]; }
+    for (let i = z + 1, l = mine[z]; i < mine.length; i++) { if (l.note || mine[i].y - l.y > far || mine[i].info) mine[i].note = true; l = mine[i]; }
+  });
+  pages.forEach((mine, n) => { if (n) for (const l of mine) if (l.note && same(l, pages[n - 1].filter(o => o.note))) l.gone = true; });
+  for (let i = lines.length - 1; i >= 0; i--) if (lines[i].gone) lines.splice(i, 1);
+}
+
+// ── 칸 ──
+// 글자가 덮은 가로 구간들. n줄까지는 걸쳐 있어도 틈으로 본다
+function cover(spans, n) {
+  const ev = spans.flatMap(([a, b]) => b > a ? [[a, 1], [b, -1]] : []).sort((x, y) => x[0] - y[0] || x[1] - y[1]), out = [];
+  let k = 0;
+  for (const [x, d] of ev) { const was = k > n; k += d; if (!was && k > n) out.push([x, x]); else if (was && k <= n) out[out.length - 1][1] = x; }
+  return out;
+}
+const apart = (p, q) => Math.max(q[0] - p[1], p[0] - q[1]);   // 두 구간 사이의 틈 (겹치면 음수)
+const nearest = (list, s) => { let k = -1, best = Infinity; list.forEach((c, i) => { if (!c) return; const d = apart(c, s); if (d < best - 1e-6) { best = d; k = i; } }); return k; };
+const range = w => [w.x, w.x2];
+// 세로선이 없는 표: 거래 줄의 글자가 모두 비켜 가는 틈으로 칸을 나누고, 제목을 차례대로 짝짓는다 → [{ d: 값의 자리, t: 제목의 자리 }]
+function gapCols(b) {
+  const texts = l => l.words.map(w => w.t), inner = b.lines.filter(l => !l.head && !l.note && !l.info && !isTotal(texts(l))), body = inner.filter(l => l.data);
+  if (!body.length) return null;
+  const wide = Math.max(...body.map(l => l.words[l.words.length - 1].x2)) - Math.min(...body.map(l => l.words[0].x)), slim = l => l.runs.every(r => r.x2 - r.x < wide * 0.4);
+  // 두 줄로 적은 거래의 둘째 줄처럼 숫자가 적은 줄도 칸을 찾는 데 쓴다. 안내문처럼 길게 이어지는 줄은 뺀다
+  const use = inner.filter(l => l.data || (l.runs.length > 2 && /\d/.test(l.text) && slim(l))), h = mid(use.map(l => l.h)), spans = list => list.flatMap(l => l.parts.map(w => [w.x + 0.03 * h, w.x2 - 0.03 * h]));
+  let cols = cover(spans(use), Math.floor(use.length * 0.02));
+  const rare = spans(inner.filter(l => use.includes(l) || slim(l))).filter(s => !cols.some(c => apart(c, s) < 0));   // 드물게만 적히는 칸, 늘 두 줄로 넘어가서 거래 줄에는 글이 없는 칸
+  if (rare.length) cols = [...cols, ...cover(rare, 0)].sort((x, y) => x[0] - y[0]);
+  const cuts = [...groupBy(use.flatMap(l => l.cuts), c => Math.round(c)).values()].filter(c => c.length > use.length * 0.5).map(c => mid(c));
+  cols = cols.flatMap(([a, z]) => { const mine = cuts.filter(c => c > a + 0.5 && c < z - 0.5).sort((x, y) => x - y); return [...mine, z].map((c, i) => [i ? mine[i - 1] : a, c]); });
+  const heads = headCols(b, h);
+  if (!heads.length) return cols.map(d => ({ d, t: null }));
+  const barred = (p, q) => cuts.some(c => c > Math.min(p[1], q[1]) - 0.5 && c < Math.max(p[0], q[0]) + 0.5), join = (i, k) => cols.splice(Math.min(i, k), 2, [Math.min(cols[i][0], cols[k][0]), Math.max(cols[i][1], cols[k][1])]);
+  const has = (l, c) => l.parts.some(w => apart(range(w), c) < 0), wordy = c => { const v = use.flatMap(l => l.parts.filter(w => apart(range(w), c) < 0)); return v.filter(w => num(w.t) === null && !dayOf(w.t)).length > v.length * 0.6; }, never = (p, q) => { let n = 0, m = 0; for (const l of inner) { const x = has(l, p), y = has(l, q); if (x && y) return false; n += x; m += y; } return n > 1 && m > 1; };
+  for (;;) {
+    const to = alignCols(cols, heads, barred, h, cols.map(c => use.some(l => has(l, c)) ? 2 : 0.4)), sides = i => [i - 1, i + 1].filter(k => cols[k] && !barred(cols[k], cols[i])).sort((p, q) => apart(cols[p], cols[i]) - apart(cols[q], cols[i]));
+    // 두 줄짜리 거래에서 첫 줄은 오른쪽, 둘째 줄은 왼쪽에 붙여 적으면 한 칸이 둘로 보인다. 함께 적힌 줄이 없고 같은 제목 아래면 한 칸이다
+    let i = cols.findIndex((c, i) => to[i] < 0 && sides(i).some(k => to[k] >= 0 && nearest(heads, c) === to[k] && never(c, cols[k])));
+    if (i >= 0) { join(i, sides(i).find(k => to[k] >= 0 && nearest(heads, cols[i]) === to[k] && never(cols[i], cols[k]))); continue; }
+    // 이름 칸 안의 띄어쓰기가 줄마다 같은 자리에 있으면 틈처럼 보인다. 제목이 없는 쪽을 가까운 칸에 합친다 (칸의 글을 통째로 찍는 문서에는 거짓 틈이 없다)
+    // 다만 한글과 영문의 글꼴이 달라 '금 99.99'를 두 번에 나눠 찍기도 한다: 둘 다 글자로 된 칸이면 합친다
+    const split = (i, k) => apart(cols[k], cols[i]) < EM * h && (!b.whole || (to[k] >= 0 && wordy(cols[i]) && wordy(cols[k])));
+    i = cols.findIndex((c, i) => to[i] < 0 && sides(i).some(k => split(i, k)));
+    if (i >= 0) { join(i, sides(i).find(k => split(i, k))); continue; }
+    const out = [];
+    let j = 0;
+    cols.forEach((d, i) => { if (to[i] >= 0) while (j < to[i]) out.push({ d: null, t: heads[j++] }); out.push({ d, t: to[i] < 0 ? null : heads[j++] }); });
+    while (j < heads.length) out.push({ d: null, t: heads[j++] });
+    for (let i = out.length - 1; i >= 0; i--) if (!out[i].d && out[i].t.extra) out.splice(i, 1);
+    // 값이 없는 칸의 제목이 옆 제목에 바짝 붙어 있으면 한 제목이 띄어 쓴 것이다
+    if (!b.whole) for (let i = 0; i < out.length; i++) if (!out[i].d) for (const k of [i + 1, i - 1]) if (out[k] && out[k].t && apart(out[k].t, out[i].t) < EM * h && !barred(out[k].t, out[i].t)) { out[k].t = [Math.min(out[k].t[0], out[i].t[0]), Math.max(out[k].t[1], out[i].t[1])]; out.splice(i--, 1); break; }
+    return out;
+  }
+}
+// 제목의 자리. 가장 많은 칸을 적은 줄을 바탕으로, 그 줄에 없는 자리의 제목을 더한다
+function headCols(b, h) {
+  for (const l of b.lines) if (l.head) {
+    // '거 래 일 자'처럼 글자를 벌려 쓴 제목은 그 간격보다 넓은 틈에서만 나눈다
+    const gaps = l.words.slice(1).map((w, i) => w.x - l.words[i].x2), airy = l.words.filter(w => w.t.length < 2).length > l.words.length * 0.5;
+    if (b.whole && !airy) { l.units = l.runs.map(range); l.words.forEach(w => { w.unit = range(w.part); }); continue; }
+    const limit = airy ? Math.max(0.35 * h, 1.4 * mid([...gaps])) : 0.35 * h, units = [];
+    l.words.forEach((w, i) => { const p = units[units.length - 1]; if (p && gaps[i - 1] <= limit && !l.cuts.some(c => c > p[1] - 0.5 && c < w.x + 0.5)) p[1] = w.x2; else units.push([w.x, w.x2]); w.unit = units[units.length - 1]; });
+    l.units = units;
+  }
+  const base = b.head.reduce((a, l) => l.units.length >= a.length ? l.units : a, []), all = b.head.flatMap(l => l.units.map(u => ({ u, y: l.y })));
+  let out = cover(base, 0);
+  // 위·가운데·아래 가운데 하나로 줄이 맞으면 한 층짜리 제목이다. 두 층이면 '거래내역' 아래 수량·단가·금액처럼 묶음 제목이 섞여 있어, 바탕 줄에 없는 제목은 덜 믿는다
+  const piles = []; for (const a of all) { const p = piles.find(p => apart(p.u, a.u) < 0); if (p) { p.u = [Math.min(p.u[0], a.u[0]), Math.max(p.u[1], a.u[1])]; p.y.push(a.y); } else piles.push({ u: a.u, y: [a.y] }); }
+  const even = f => { const v = piles.map(p => f(p.y)); return Math.max(...v) - Math.min(...v) < 0.35 * h; }, extra = !(even(y => Math.min(...y)) || even(y => (Math.min(...y) + Math.max(...y)) / 2) || even(y => Math.max(...y)));
+  for (const { u } of all) if (!out.some(c => apart(c, u) < 0)) out = [...out, Object.assign([...u], { extra })].sort((x, y) => x[0] - y[0]);
+  return out;
+}
+// 값의 자리마다 몇 번째 제목인지 (없으면 -1). 순서는 바뀌지 않는다
+function alignCols(cols, heads, barred, h, skip) {
+  const n = cols.length, m = heads.length, c = s => (s[0] + s[1]) / 2, over = (p, q) => -apart(p, q) > 0.3 * Math.min(p[1] - p[0], q[1] - q[0]);
+  const odd = (d, t) => apart(d, t) >= 0 && (heads.some(o => !o.extra && over(d, o)) || cols.some(o => over(o, t)));   // 바로 위아래에 다른 짝이 있는데 옆의 것과 잇는 경우
+  if (n === m && cols.every((d, i) => !barred(d, heads[i]) && !odd(d, heads[i]) && (!i || c(heads[i - 1]) < c(d)) && (i === n - 1 || c(d) < c(heads[i + 1])))) return cols.map((_, i) => i);
+  const f = Array.from({ length: n + 1 }, () => Array(m + 1).fill(Infinity)), from = f.map(r => r.map(() => 0));
+  f[0][0] = 0;
+  const put = (i, j, v, k) => { if (v < f[i][j]) { f[i][j] = v; from[i][j] = k; } };
+  for (let i = 0; i <= n; i++) for (let j = 0; j <= m; j++) {
+    if (i < n && j < m && !barred(cols[i], heads[j])) put(i + 1, j + 1, f[i][j] + 1 - Math.exp(-Math.max(0, apart(cols[i], heads[j])) / h / 5) + Math.abs(c(cols[i]) - c(heads[j])) / h * 1e-3 + (odd(cols[i], heads[j]) ? 1.5 : 0) + (heads[j].extra ? 0.3 : 0), 1);
+    if (i < n) put(i + 1, j, f[i][j] + skip[i], 2);   // 거래 줄에는 없는 칸(쪽 아래의 글일 수 있다)은 쉽게 버린다
+    if (j < m) put(i, j + 1, f[i][j] + (heads[j].extra ? 0 : 0.5), 3);
+  }
+  const out = Array(n).fill(-1);
+  for (let i = n, j = m; i || j;) { const k = from[i][j]; if (k === 1) out[--i] = --j; else if (k === 2) i--; else j--; }
+  return out;
+}
+// 칸 나누는 방법들 × 줄 나누는 방법들 → Map(방법 → { rows, heads: 제목이 몇 줄인지 })
+function waysOf(b) {
+  const out = new Map(), body = b.lines.filter(l => l.data && !l.head), join = list => bars(list.map(p => ({ p, a: 0, b: 9 }))).map(v => v.p), kinds = [];
+  const inner = l => l.cuts.filter(c => c > l.words[0].x && c < l.words[l.words.length - 1].x2).length;
+  if (body.filter(l => inner(l) > 1).length > body.length * 0.6) {   // 줄마다 세로선으로 나뉜 표
+    const X = join(b.lines.flatMap(l => l.cuts));
+    kinds.push({ n: X.length + 1, cut: true, left: [-1, ...X], of: (w, l) => {
+      const r = b.whole ? w.part : w, at = x => { let k = 0; for (const c of l.cuts) if (c <= x) k = Math.max(k, X.findIndex(v => Math.abs(v - c) < 2) + 1); return k; }, c = (r.x + r.x2) / 2, pad = 1.2 * l.h;
+      if (!l.cuts.some(c => c > r.x + 1 && c < r.x2 - 1)) return at(c);
+      // 칸을 넘친 글: 왼쪽에 붙여 적은 것은 시작한 칸, 오른쪽에 붙여 적은 것은 끝난 칸, 가운데 맞춘 것은 가운데 칸
+      const left = l.cuts.some(c => c <= r.x + 1 && c > r.x - pad), right = l.cuts.some(c => c >= r.x2 - 1 && c < r.x2 + pad), start = at(r.x + 1), end = at(r.x2 - 1);
+      return num(r.t) !== null ? (right ? end : left ? start : at(c)) : left ? start : right ? end : at(c);
+    } });
+  } else if (b.head.some(l => inner(l) > 1)) {   // 제목 줄에만 칸 구분이 있는 표
+    const X = join(b.head.flatMap(l => l.cuts));
+    kinds.push({ n: X.length + 1, of: w => X.filter(c => c <= w.c).length });
+  }
+  const gaps = gapCols(b);
+  if (gaps) { const D = gaps.map(g => g.d || g.t), T = gaps.map(g => g.t); kinds.push({ n: gaps.length, of: (w, l) => l.head && T.some(Boolean) ? nearest(T, w.unit) : nearest(D, range(w.part)) }); }
+  kinds.forEach((col, i) => { for (const mode of ['band', 'join', 'pair', 'line']) out.set(i + mode, rowsOf(b, col, mode) || rowsOf(b, col, 'line')); });
+  return out.size ? out : new Map([['', { rows: capRows(b.lines), heads: 0 }]]);
+}
+const capRows = lines => { const rows = lines.map(l => l.runs.map(r => r.t)); return rows.length > 90 ? rows.filter((r, i) => i >= rows.length - 60 || LABEL.test(r.join(''))).slice(-90) : rows; };
+
+// ── 줄 ── band = 가로선 사이를 한 줄로, join = 칸 안에서 넘어간 글을 가까운 줄에 잇기, pair = 한 거래가 여러 줄인 표에서 넘어간 글만 잇기, line = 적힌 줄 그대로
+const HALF_DAY = /^(19|20)\d\d[-./]\s?\d\d?[-./]$/;   // '2026-12-' 뒤에서 줄이 바뀐 날짜
+function rowsOf(b, col, mode) {
+  const lines = b.lines.filter(l => !l.head || b.head.includes(l)), h = mid(lines.map(l => l.h)), zero = () => Array(col.n).fill(0), [numeric, dated, filled] = [zero(), zero(), zero()];   // 되풀이된 제목은 뺀다 (한 거래의 두 줄 사이에 낄 수 있다)
+  const rows = lines.map(l => {
+    const cells = Array.from({ length: col.n }, () => []);
+    // 표의 칸을 여러 개 가로지르는 글(쪽 사이의 안내문, 계좌번호)은 칸에 나누지 않고 맨 끝 칸에 둔다
+    const wide = !l.head && (l.note || (!l.data && l.info) || (col.cut && !l.cuts.length) || (!l.rich && l.runs.some(r => new Set(l.words.filter(w => w.c > r.x && w.c < r.x2).map(w => col.of(w, l))).size > 2 && r.t.length > 24)));
+    if (!wide) for (const w of l.words) cells[col.of(w, l)].push(w); else if (l.rich) cells[0].push({ t: l.text });   // 거래처럼 보이는 줄은 '읽지 못한 줄'로 남긴다
+    return { l, y: l.y, y2: l.y, page: l.page, head: !!l.head, wide, note: wide && !l.rich ? l.text : '', cells: cells.map(c => c.map(w => w.t).join(' ')) };
+  });
+  const used = zero().map((_, c) => c).filter(c => rows.some(r => r.cells[c]));
+  // 세로선으로 나눈 표에서 여러 칸에 걸친 묶음 제목은 그 아래 칸마다 채운다
+  if (col.cut) for (const r of rows) if (r.head) {
+    let v = '', end = 0;
+    for (const c of used) {
+      const w = r.l.words.find(w => col.of(w, r.l) === c);
+      if (w) { v = r.cells[c]; end = Math.min(Infinity, ...r.l.cuts.filter(q => q > w.c)); } else if (v && end < Infinity && col.left[c] < end - 2) r.cells[c] = v;
+    }
+  }
+  for (const r of rows) if (r.l.data && !r.head) r.cells.forEach((v, c) => { if (v) { const day = !!dayOf(v); filled[c]++; dated[c] += day; numeric[c] += day || (num(v) !== null && !/^[A-Z]?\d{6,}$/.test(v)) || /^\d\d:\d\d/.test(v); } });
+  const wordy = c => numeric[c] < filled[c] * 0.6 || !filled[c], first = r => !r.head && r.cells.some((v, c) => v && dated[c] > filled[c] * 0.3 && dayOf(v));
+  const weak = r => r.cells.filter(Boolean).length < 3 && r.cells.every((v, c) => !v || HALF_DAY.test(v) || (wordy(c) && !/\d{4}/.test(v) && !dayOf(v)));
+  // 같은 칸의 글을 아래로 잇는다. 한글 낱말 중간에서 넘어간 것이면 붙인다
+  const glue = (a, z) => ({ ...a, cells: a.cells.map((v, c) => { const w = z.cells[c]; return v && w ? v + (/[가-힣]$/.test(v) && /^[가-힣]/.test(w) ? '' : ' ') + w : v || w; }), y2: z.y2, notes: [...a.notes, ...z.notes] });
+  // 쪽의 머리글·바닥글이 한 거래의 두 줄 사이에 끼지 않게 다음 거래 앞으로 미룬다
+  let list = [], wait = [];
+  const anchored = rows.some(first);
+  for (const r of rows) if (r.wide) wait.push(r); else { r.notes = r.head || !anchored || first(r) ? wait.splice(0) : []; list.push(r); }
+  // 가까운 줄부터 need번 붙인다. 거래의 알맹이가 있는 줄끼리는 붙이지 않는다. 간격이 같으면 넘어간 글은 아래로 이어진 것으로 본다 (표 전체가 그 반대가 아니면)
+  let ups = 0;
+  const gather = (list, need, loose) => {
+    const links = list.slice(1).map((r, i) => ({ i, d: r.page === list[i].page && r.head === list[i].head ? r.y - list[i].y2 : Infinity })).filter(l => l.d < (loose ? 9 : 2.2) * h).sort((a, b) => a.d - b.d);
+    links.forEach((l, i) => { l.rank = i && l.d - links[i - 1].d < 0.05 * h ? links[i - 1].rank : i; });
+    const group = list.map((r, i) => ({ solid: !loose && !weak(r), id: i })), root = i => group[i].id === i ? i : root(group[i].id);
+    for (const { i } of links.sort((a, b) => a.rank - b.rank || (ups < 0 ? b.i - a.i : a.i - b.i))) {
+      const a = root(i), z = root(i + 1);
+      if (need < 1 || a === z || (group[a].solid && group[z].solid)) continue;
+      group[z].id = a; group[a].solid = group[a].solid || group[z].solid; need--;
+    }
+    return [...groupBy(list.map((r, i) => i), root).values()].map(g => g.map(i => list[i]).reduce(glue));
+  };
+  if (mode === 'band') {
+    const top = l => mid([l.words[0], l.words[l.words.length >> 1], l.words[l.words.length - 1]].map(w => Math.max(-1, ...l.pg.hs.filter(s => s.p <= l.y - l.h * 0.3 && s.a <= w.c + 1 && s.b >= w.c - 1).map(s => s.p))));
+    const groups = [...groupBy(list, (r, t = top(r.l)) => t < 0 ? r : r.page + '/' + Math.round(t) + r.head).values()];
+    if (groups.length === list.length || groups.some(g => g.length > 6)) return null;
+    list = groups.map(g => g.reduce(glue));
+  } else if (mode !== 'line') {
+    const heads = list.filter(r => r.head), body = list.filter(r => !r.head), at = body.map((r, i) => first(r) ? i : -1).filter(i => i >= 0), sizes = groupBy(at.slice(1).map((v, i) => body.slice(at[i], v).filter(r => !weak(r)).length), n => n);
+    const K = mode === 'join' ? 1 : [...sizes.entries()].sort((a, b) => b[1].length - a[1].length).map(e => e[0])[0] || 1;
+    if (mode === 'pair' && (K < 2 || K > 3 || heads.length < K)) return null;
+    for (let i = 1; i + 1 < body.length; i++) if (weak(body[i]) && !weak(body[i - 1]) && !weak(body[i + 1]) && body[i - 1].page === body[i + 1].page) { const d = body[i + 1].y - 2 * body[i].y + body[i - 1].y; ups += Math.abs(d) < 0.05 * h ? 0 : Math.sign(d); }
+    const top = heads.length > K ? gather(heads, heads.length - K, true) : heads;
+    let rest;
+    if (K < 2) rest = body.some(weak) ? gather(body, Infinity) : body;
+    else {   // 거래(날짜가 있는 줄)에서 다음 거래까지 K줄보다 많으면 많은 만큼 붙인다
+      rest = gather(body.slice(0, at[0] + 1), Infinity);
+      for (let k = 0, open = rest.pop(); k < at.length; k++) {
+        const z = at[k + 1] === undefined ? body.length : at[k + 1], part = [open, ...body.slice(at[k] + 1, z), ...body.slice(z, z + 1)], more = part.length - (z < body.length ? 1 : 0) - K, done = more > 0 ? gather(part, more) : part;
+        open = z < body.length ? done.pop() : null;
+        rest.push(...done);
+      }
+    }
+    if (top.length + rest.length === list.length) return null;
+    list = [...top, ...rest];
+  }
+  const row = r => [...used.map(c => r.cells[c]), r.note];
+  return { rows: [...list.flatMap(r => [...r.notes, r]), ...wait].map(row), heads: list.filter(r => r.head).length };
+}
 // ── 1. 파일 읽기 ──
 // 어떤 형식이든 [{ name, rows: [[칸, …], …] }]로 만든다. 칸은 숫자이거나 글자이고, 날짜는 'YYYY-MM-DD' 글자, 빈 칸은 ''
 // 엑셀(xlsx), 옛 엑셀(xls), CSV·TXT, 확장자만 xls인 HTML 표와 XML 표를 읽는다
@@ -9,16 +464,16 @@ const u16 = (b, p) => b[p] | b[p + 1] << 8, u32 = (b, p) => (u16(b, p) | u16(b, 
 const f64 = (b, p) => new DataView(b.buffer, b.byteOffset + p, 8).getFloat64(0, true);
 const MAX_BYTES = 80e6;
 
-async function readBook(b, depth = 0) {
+async function readBook(b, passes = [], depth = 0, tell) {
   const head = [...b.subarray(0, 12)].map(x => x.toString(16).padStart(2, '0')).join('');
   if (!b.length) throw fail('빈 파일입니다');
-  if (head.startsWith('504b0304')) return readZip(b, depth);
+  if (head.startsWith('504b0304')) return readZip(b, passes, depth);
   if (head.startsWith('d0cf11e0a1b11ae1')) return readOle(b);
   if (/^09(00|02|04|08)..00/.test(head)) return readXls(b);
-  if (head.startsWith('25504446')) throw fail('PDF는 읽지 못합니다. 증권사 화면에서 엑셀이나 CSV로 저장해 주세요');
+  if (head.startsWith('25504446')) return readPdf(b, passes, tell);
   if (/^(ffd8ff|89504e47|47494638|52494646|.{8}66747970)/.test(head)) throw fail("사진은 여기에서 읽지 못합니다. '+ 거래 기록'의 스크린샷 불러오기를 써 주세요");
   const text = decode(b);
-  if ((text.slice(0, 2000).match(/[\u0000-\u0008\u000e-\u001f\ufffd]/g) || []).length > 20) throw fail('알아볼 수 없는 파일입니다. 엑셀이나 CSV로 저장해 주세요');
+  if ((text.slice(0, 2000).match(/[\u0000-\u0008\u000e-\u001f\ufffd]/g) || []).length > 20) throw fail('알아볼 수 없는 파일입니다. 엑셀, CSV, PDF 가운데 하나로 받아 주세요');
   if (/<(\w+:)?Workbook[\s>]/i.test(text.slice(0, 3000))) return readXmlBook(text);
   if (/<table[\s>]/i.test(text)) return readHtml(text);
   return [{ name: '', rows: splitText(text) }];
@@ -166,13 +621,13 @@ function zipList(b) {
   }
   return files;
 }
-async function readZip(b, depth) {
+async function readZip(b, passes, depth) {
   const files = zipList(b), names = [...files.keys()];
   if (names.some(n => /^xl\/.*\.xml$/i.test(n))) return readXlsx(files);
   if (names.some(n => /^xl\/.*\.bin$/i.test(n))) throw fail('xlsb 형식은 읽지 못합니다. 엑셀에서 xlsx로 다시 저장해 주세요');
   const out = [];
-  if (!depth) for (const n of names) if (/\.(xlsx?|csv|txt|html?)$/i.test(n)) out.push(...await readBook(await files.get(n)(), 1));
-  if (!out.length) throw fail('압축 파일 안에서 엑셀이나 CSV를 찾지 못했습니다');
+  if (!depth) for (const n of names) if (/\.(xlsx?|csv|txt|html?|pdf)$/i.test(n)) out.push(...await readBook(await files.get(n)(), passes, 1));
+  if (!out.length) throw fail('압축 파일 안에서 읽을 수 있는 파일(엑셀, CSV, PDF)을 찾지 못했습니다');
   return out;
 }
 const colOf = ref => [...ref.replace(/[^A-Z]/g, '')].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
@@ -373,7 +828,7 @@ const HEADS = [
   ['cur', /통화|화폐|currency|^cur\.?$/], ['price', /단가.*환율|환율.*단가/], ['avgfx', /(매입|평균|매수|취득)환율/], ['fx', /환율|exchangerate|^fx/],
   ['sday', /(결제|수도)(예정)?(일자|일$|일\()/], ['tday', /(체결|매매|약정|계약|매도|매수|청산)(일자|일시|일$|일\(|날짜)/], ['oday', /주문(일자|일시|일$)/], ['asof', /기준일|조회일|평가일/],
   ['date', /^(거래|처리|입출고|입출금|입금|지급|발생|영업)?(일자|일시|날짜|일$)|^거래일|^date/], ['time', /시간$|시각$|^time$|시간\(/],
-  ['code', /종목(코드|번호)|단축코드|표준코드|isin|^코드|심볼|티커|symbol|ticker|상품(코드|번호)/], ['name', /종목|상품명|증권명|품목|^name$|^security|^description$/],
+  ['code', /종목(코드|번호)|단축코드|표준코드|isin|^코드|심볼|티커|symbol|ticker|상품(코드|번호)/], ['name', /종목|상품명|증권명|품목|^명$|^name$|^security|^description$/],
   ['cash', /예수금|거래후잔액|예탁금?잔|현금잔|잔액|외화잔|원화잔|예탁총|잔고(금액|액)/], ['real', /(실현|매매|청산)손익/], ['rate', /(수익|손익)[률율]|등락|비중|이율|대비/], ['pnl', /손익|차익/],
   ['value', /평가(금액|액|금$|총액|금\()/], ['now', /현재가|^종가|^시세|평가(단가|가$)|기준가|전일가|당일가/],
   ['fee', /수수료|제비용|^fee|commission|^비용$/], ['amt', /^세전/], ['net', /^세후/], ['tax', /세금|세액|거래세|농특세|소득세|주민세|지방세|원천|제세|^tax|세$|세\(/],
@@ -604,6 +1059,7 @@ function readTrades(lay, roles, words = {}) {
   // 줄마다 숫자
   const fxs = colsOf(roles, 'fx'), lefts = colsOf(roles, 'left'), cashs = colsOf(roles, 'cash'), one = (...r) => colsOf(roles, ...r)[0];
   const out = [];
+  let torn = 0;
   for (const x of list) {
     const by = cols.by[x.cur], abs = c => { const v = at(x, c); return v === null ? 0 : Math.abs(v); };
     const base = { at: x.at, blank: x.blank, day: x.day, by: x.by, settle: x.settle, time: x.time, word: x.word, code: x.stock.code, isin: x.stock.isin, name: x.stock.name, market: x.stock.market, cur: x.cur, cells: x.cells,
@@ -619,6 +1075,8 @@ function readTrades(lay, roles, words = {}) {
     let kind = x.off ? 'etc' : x.kind, qty = Math.abs(signed) || inq || outq;
     if ((kind === '?' || !kind) && x.has && (inq || outq)) kind = inq ? 'in' : 'out';
     if (kind === 'corp') base.dir = outq || /출고/.test(flat(x.word)) || signed < 0 ? -1 : 1;
+    // 매수·매도인데 수량 칸의 글을 숫자로 읽지 못한 줄은 말없이 버리지 않고 '넣지 않은 줄'로 보여 준다
+    if ((kind === 'buy' || kind === 'sell') && !qty && num(x.cells[by.q]) === null && /\d/.test(String(x.cells[by.q] ?? ''))) { torn++; junk.push({ at: x.at, cells: x.cells }); continue; }
     if ((kind === 'buy' || kind === 'sell') && !qty) kind = 'etc';                                // 주문만 하고 체결되지 않은 줄, 매매대금만 적힌 줄
     const trade = kind === 'buy' || kind === 'sell';
     let price = abs(by.p), amt = by.a ? by.a.set && !trade ? 0 : by.a.of(x) : 0, ok = false;
@@ -649,7 +1107,7 @@ function readTrades(lay, roles, words = {}) {
   const { list: sorted, left } = right(ways[1].left) > right(ways[0].left) ? ways[1] : ways[0];
   sorted.forEach((x, i) => { const v = left ? x.left[left.n] ?? null : null; x.i = i; x.left = left && left.lone ? null : v; if (left && left.lone && v !== null) x.hint = v; });
   const trades = sorted.filter(isTrade), full = x => x.qty > 0 && x.price > 0 && (x.code || x.isin || x.name);
-  const res = { type: 'trades', out: sorted, trades, junk, basis, cols, roles, timed, leftOk: left ? left.ok : 0, leftBad: left ? left.bad : 0, good: trades.filter(full).length, checked: trades.filter(x => x.ok).length, raw: trades.filter(x => x.raw).length };
+  const res = { type: 'trades', out: sorted, trades, junk, basis, cols, roles, timed, leftOk: left ? left.ok : 0, leftBad: left ? left.bad : 0, good: trades.filter(full).length, checked: trades.filter(x => x.ok).length, raw: trades.filter(x => x.raw).length, torn };
   res.score = res.good * 2 + res.checked + (res.leftOk || 0) + out.filter(x => !['?', '', 'etc'].includes(x.kind)).length * 0.5;
   return res;
 }
@@ -727,6 +1185,12 @@ function readBalance(lay, roles) {
 // forms = AI나 사용자가 알려 준 양식 { 제목 줄: { cols: { 칸: 뜻 }, words: { 거래 종류 글자: 종류 }, hand: 사용자가 직접 고른 것, type } } (제목 줄이 같으면 다시 묻지 않는다)
 const signature = names => names.map(flat).join('|') || '#' + names.length;
 function understand(table, forms = {}) {
+  // PDF는 표를 되살리는 방법이 여럿이다 → 가장 많이 맞고, 읽지 못한 줄이 가장 적은 것 (맨 끝 칸에만 적힌 줄은 쪽의 머리글·바닥글이다)
+  if (table.ways) {
+    const worth = t => t.score * (doubts(t).length ? 0.3 : 1) - (t.junk || []).length * 0.25, all = table.ways.map(rows => { const t = understand({ ...table, ways: null, rows }, forms); return t.junk ? { ...t, junk: t.junk.filter(r => r.cells.some((v, c) => v !== '' && (c + 1) % (t.lay.names.length / t.lay.lines))) } : t; }), hand = all.filter(t => t.type && t.form && t.form.hand), known = hand.length ? hand : all.filter(t => t.type);   // 칸의 뜻을 직접 고른 방법이 있으면 그 가운데서
+    if (known.length) return known.reduce((a, b) => worth(b) > worth(a) + 1e-6 ? b : a);
+    return all.reduce((a, b) => b.lay && (!a.lay || likeTable(b.lay) > likeTable(a.lay) + 1e-6) ? b : a);
+  }
   let best = null;
   const tried = layouts(table.rows, table.name + ' ' + (table.file || '')), formOf = lay => forms[signature(lay.names)], hand = tried.find(lay => (formOf(lay) || {}).hand);
   for (const lay of hand ? [hand] : tried) {
@@ -742,10 +1206,8 @@ function understand(table, forms = {}) {
   return best || { type: '', out: [], lay: hand || mainLay(tried), score: 0 };
 }
 // 알아보지 못한 표에서 진짜 제목 줄로 보이는 것: 그 아래로 숫자가 든 줄이 가장 많이 이어지는 것
-function mainLay(tried) {
-  const like = lay => { const wide = lay.names.filter(Boolean).length || lay.names.length; return total(lay.recs.slice(0, 200), r => { const n = r.cells.filter(v => v !== '').length, d = r.cells.filter(v => v !== '' && num(v) !== null).length; return d > 1 && n >= wide * 0.5 ? 1 : -0.3; }) + wide / 100 - lay.lines / 10; };
-  return tried.map(lay => [like(lay), lay]).sort((a, b) => b[0] - a[0]).map(x => x[1])[0] || null;
-}
+const likeTable = lay => { const wide = lay.names.filter(Boolean).length || lay.names.length; return total(lay.recs.slice(0, 200), r => { const n = r.cells.filter(v => v !== '').length, d = r.cells.filter(v => v !== '' && num(v) !== null).length; return d > 1 && n >= wide * 0.5 ? 1 : -0.3; }) + wide / 100 - lay.lines / 10; };
+const mainLay = tried => tried.map(lay => [likeTable(lay), lay]).sort((a, b) => b[0] - a[0]).map(x => x[1])[0] || null;
 // 제목은 거래내역이나 잔고인데 적힌 줄이 하나도 없는 표 (거래가 없던 기간을 조회한 파일)
 const isEmptyTable = lay => !!lay && new Set(lay.names.map(roleOf).filter(r => r && r !== 'x')).size > 2 && !lay.recs.some(r => !isTotal(r.cells) && r.cells.some(v => v !== '' && (num(v) !== null || dayOf(v))));
 // 제목만으로 뜻을 모르는 칸을 값으로 짐작한다. 직접 고르는 화면에 처음 골라 둘 때만 쓴다
@@ -774,7 +1236,7 @@ function doubts(t) {
   if (!t.type) return ['표에서 날짜·종목·수량 칸을 찾지 못했습니다'];
   if (t.type === 'balance') return [];
   const out = [], strange = [...new Set(t.out.filter(x => x.kind === '?' && x.qty > 0).map(x => x.word))];
-  if (t.trades.length && t.good < t.trades.length * 0.98) out.push('수량이나 단가를 읽지 못한 줄이 많습니다');
+  if (t.good < (t.trades.length + (t.torn || 0)) * 0.98) out.push('수량이나 단가를 읽지 못한 줄이 많습니다');
   if (t.raw && t.checked < t.raw * 0.9) out.push('수량×단가가 금액과 맞지 않는 줄이 많습니다');
   if ((t.byAI || (t.form && !t.form.hand)) && t.trades.length && !t.raw) out.push('금액 칸이 없어 수량과 단가를 검산하지 못했습니다');
   if (!t.trades.length && !t.out.some(x => ['div', 'interest', 'fx', 'cashin', 'cashout', 'in', 'out', 'offer', 'corp'].includes(x.kind))) out.push('매수·매도를 찾지 못했습니다');
@@ -1824,23 +2286,25 @@ const KINDS_KO = { buy: '매수', sell: '매도', in: '입고', out: '출고', c
 const ROLE_KO = [['', '(상관없음)'], ['date', '거래한 날'], ['sday', '결제일'], ['time', '시각'], ['kind', '매수·매도 구분'], ['code', '종목코드'], ['name', '종목명'], ['qty', '수량'], ['price', '단가'], ['amt', '금액'], ['fee', '수수료'], ['tax', '세금'], ['net', '정산금액'], ['left', '잔고 수량'], ['cur', '통화'], ['fx', '환율'],
   ['bq', '매수 수량'], ['bp', '매수 단가'], ['ba', '매수 금액'], ['sq', '매도 수량'], ['sp', '매도 단가'], ['sa', '매도 금액'], ['avg', '매입 단가'], ['cost', '매입 금액'], ['now', '현재가'], ['value', '평가 금액']];
 let F = null, turn = 0;
-const fresh = () => ({ step: 'pick', say: '', err: '', note: '', tables: [], bad: [], parts: [], set: new Map(), forms: { ...memo().forms }, tried: new Set(), names: new Map(), asked: new Set(), skip: new Set(), unknown: [], hist: null, cal: null, today: localDay(), res: null, far: [], edges: [], holes: [], clash: [], stamp: '', edit: '', more: new Set(),
+const fresh = () => ({ step: 'pick', say: '', err: '', note: '', tables: [], bad: [], locked: [], keys: [], opened: 0, parts: [], set: new Map(), forms: { ...memo().forms }, tried: new Set(), names: new Map(), asked: new Set(), skip: new Set(), unknown: [], hist: null, cal: null, today: localDay(), res: null, far: [], edges: [], holes: [], clash: [], stamp: '', edit: '', more: new Set(),
   ans: { now: new Map(), avg: new Map(), keep: new Set(), move: new Set(), real: new Map(), hand: new Set(), div: new Map() } });
 const draw = () => { if (journalView === 'files' && document.getElementById('journal-modal').classList.contains('open')) renderJournalContent(); };
 
 // ① 파일 읽기
-async function take(files) {
-  const me = ++turn, gone = () => me !== turn, say = t => { if (!gone()) { F.say = t; draw(); } };
-  Object.assign(F, { step: 'busy', err: '', note: '' });
+// key = 비밀번호가 걸린 PDF에 적어 준 비밀번호. 이 화면이 열려 있는 동안만 기억해(F.keys) 뒤에 고른 PDF에도 써 본다. 저장하거나 보내지 않는다
+async function take(files, key = '') {
+  const keys = [...new Set([key, key.normalize('NFKC').replace(/\s/g, ''), ...F.keys].filter(Boolean))], me = ++turn, gone = () => me !== turn, say = t => { if (!gone()) { F.say = t; draw(); } };
+  Object.assign(F, { step: 'busy', err: '', note: '', bad: F.bad.filter(b => !files.some(f => f.name === b.file)) });
   for (const f of files) {
     const id = [f.name, f.size, f.lastModified].join('|');
     say(`${f.name} 읽는 중`);
-    let book = null, why = '파일을 읽지 못했습니다';
-    try { book = await readBook(new Uint8Array(await f.arrayBuffer())); } catch(e) { why = e.say || why; }
+    let book = null, why = '파일을 읽지 못했습니다', locked = false;
+    try { book = await readBook(new Uint8Array(await f.arrayBuffer()), keys, 0, (n, all) => say(`${f.name} 읽는 중 (${n}/${all}쪽)`)); } catch(e) { why = e.say || why; locked = !!e.locked; }
     if (gone()) return;
     // 같은 파일을 다시 고르면 새로 읽는다. 이름만 같은 다른 파일은 따로 둔다 (겹친 거래는 한 번만 센다)
-    F.bad = F.bad.filter(b => b.id !== id);
+    F.locked = F.locked.filter(x => x.id !== id);
     F.tables = F.tables.filter(x => x.from !== id);
+    if (locked) { F.locked.push({ id, f, wrong: !!key }); continue; }
     if (!book) { F.bad.push({ id, file: f.name, why }); continue; }
     const sheets = book.filter(s => s.rows.filter(r => !isBlank(r)).length > 1);
     const mine = sheets.map((sheet, i) => { const table = { ...sheet, file: f.name }; return { id: id + '/' + i, from: id, file: f.name, sheet: sheets.length > 1 ? sheet.name : '', saved: f.lastModified > 1.4e12 ? localDay(new Date(f.lastModified)) : '', table, t: understand(table, F.forms), aiErr: '' }; });
@@ -1850,7 +2314,13 @@ async function take(files) {
     F.tables.push(...use);
     if (!use.length) F.bad.push({ id, file: f.name, why: '거래내역이나 잔고 표를 찾지 못했습니다' });
   }
-  await match(me);
+  F.keys = keys;
+  F.opened = key ? files.length - F.locked.length : 0;
+  if (!F.locked.length) return match(me);
+  F.step = 'lock';
+  draw();
+  const box = document.querySelector('#journal-content .bk-key');
+  if (box) box.focus();
 }
 // 규칙으로 읽은 것이 미심쩍으면 AI에게 칸의 뜻을 묻는다 (같은 양식은 한 번만)
 async function askForm(x, say) {
@@ -2086,14 +2556,21 @@ function view(el) {
   if (!F) F = fresh();
   if (F.step === 'check' && !F.err && F.stamp !== dataStamp()) { plan(); F.note = '앱의 기록이 바뀌어 다시 계산했습니다'; }
   el.innerHTML = `<div class="modal-title" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px"><span>증권사 파일 넣기</span>
-    <button ${on('back')} style="font-size:12px;padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:var(--bg3);color:var(--text2);cursor:pointer">← 뒤로</button></div>` + (F.step === 'busy' ? busyView() : F.step === 'check' ? checkView() : F.step === 'done' ? doneView() : pickView());
+    <button ${on('back')} style="font-size:12px;padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:var(--bg3);color:var(--text2);cursor:pointer">← 뒤로</button></div>` + (F.step === 'busy' ? busyView() : F.step === 'lock' ? lockView() : F.step === 'check' ? checkView() : F.step === 'done' ? doneView() : pickView());
 }
-const pickView = () => noticeHtml() + `<div class="check-help" style="font-size:13px;color:var(--text2)">증권사에서 엑셀이나 CSV로 저장한 <b>거래내역</b> 파일을 골라 주세요. 여러 계좌의 파일을 한꺼번에 골라도 됩니다. 무엇이 바뀌는지 먼저 보여 드리고, 확인을 누르셔야 들어갑니다.</div>
+const pickView = () => noticeHtml() + `<div class="check-help" style="font-size:13px;color:var(--text2)">증권사에서 받은 <b>거래내역</b> 파일을 골라 주세요. 엑셀, CSV, PDF를 읽고, 비밀번호가 걸린 PDF도 됩니다. 여러 계좌의 파일을 한꺼번에 골라도 됩니다. 무엇이 바뀌는지 먼저 보여 드리고, 확인을 누르셔야 들어갑니다.</div>
   ${picker('파일 고르기', 'q-save')}
   <div class="check-help" style="margin-top:14px"><b style="color:var(--text2)">지금 잔고</b> 파일도 함께 고르면 수량까지 맞춰 보므로 따로 확인하실 것이 거의 없습니다.</div>
   <div class="check-help">앱의 기록은 이 기기에만 있으니, PC에서 받은 파일은 이 기기로 옮긴 뒤 골라 주세요.</div>
   <div class="check-help">파일은 이 기기 안에서만 읽고 서버에 올리지 않습니다. 처음 보는 양식이면 칸 제목과 예시 몇 줄(날짜·종목·수량·금액)만 AI에 보내 칸의 뜻을 묻습니다. 계좌번호와 이름은 가립니다.</div>
-  ${fold('how', '어디서 받나요?', `<div class="check-help"><b>키움 국내</b> 영웅문4 [0365] 거래내역에서 표를 오른쪽 클릭 → Excel로 저장<br><b>키움 해외</b> 영웅문Global [2110] 거래내역. 한 번에 3개월까지라 나눠 받아 모두 고르면 됩니다<br><b>키움 금현물</b> 영웅문4 [1365]<br><b>메리츠</b> 거래내역 화면의 엑셀 저장이나 파일로 보내기<br>화면 번호는 바뀌었을 수 있습니다. 기간이 서로 겹쳐도 같은 거래는 한 번만 셉니다.</div>`)}`;
+  ${fold('how', '어디서 받나요?', `<div class="check-help"><b>키움 국내</b> 영웅문4 [0365] 거래내역에서 표를 오른쪽 클릭 → Excel로 저장<br><b>키움 해외</b> 영웅문Global [2110] 거래내역. 한 번에 3개월까지라 나눠 받아 모두 고르면 됩니다<br><b>키움 금현물</b> 영웅문4 [1365]<br><b>메리츠</b> 거래내역 화면의 엑셀 저장이나 파일로 보내기<br>PDF로만 받을 수 있으면 PDF도 됩니다. 둘 다 있으면 엑셀이 더 정확합니다<br>화면 번호는 바뀌었을 수 있습니다. 기간이 서로 겹쳐도 같은 거래는 한 번만 셉니다.</div>`)}`;
+// 비밀번호가 걸린 PDF. 브라우저가 비밀번호를 저장하겠냐고 묻지 않도록 password 칸을 쓰지 않고 글자만 가린다
+function lockView() {
+  const n = F.locked.length, wrong = F.locked.some(x => x.wrong);
+  return card(`<b>${n > 1 ? `비밀번호가 걸린 PDF ${n}개` : '비밀번호가 걸린 PDF입니다'}</b>${sub(F.locked.map(x => `📄 ${esc(x.f.name)}`).join('<br>'), 'word-break:break-all')}${wrong ? `<div style="margin-top:8px;font-size:13px;color:var(--down)">${F.opened ? `${F.opened}개는 열었습니다. 남은 파일은` : '파일이'} 이 비밀번호로 열리지 않습니다. 다시 적어 주세요</div>` : ''}`,
+    `<input class="bk-in bk-key" type="text" placeholder="비밀번호" aria-label="PDF 비밀번호" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" onkeydown="if(event.key==='Enter'&&!event.isComposing)this.nextElementSibling.click()">` + btn('열기', 'unlock', '', '', true) + btn(n > 1 ? '이 파일들은 빼기' : '이 파일은 빼기', 'unlocked') + `<label class="bk-peek"><input type="checkbox" onchange="this.closest('.check-item').querySelector('.bk-key').classList.toggle('bk-shown',this.checked)"> 글자 보이기</label>`, 'bk-warn')
+    + `<div class="check-help">증권사가 알려 준 비밀번호를 적어 주세요. 생년월일 6자리(예: 850101)인 경우가 많습니다.</div><div class="check-help">비밀번호는 이 화면에서 파일을 여는 데만 씁니다. 저장하지 않고, 서버나 AI로 보내지 않습니다.</div>`;
+}
 const busyView = () => `<div class="yr-sum">${sub('잠시만 기다려 주세요')}<div style="font-size:14px;font-weight:600;color:var(--text);margin-top:6px;word-break:break-all">${esc(F.say || '파일을 읽는 중')}…</div></div>`;
 const doneView = () => `<div class="notice">${F.done.filter(Boolean).map((l, i) => `<div${i ? '' : ' style="font-weight:700"'}>${esc(l)}</div>`).join('')}</div>
   <div class="check-btns">${undoInfo() ? btn('↩ 되돌리기', 'undo') : ''}${btn('다른 파일 넣기', 'again')}${btn('일지로', 'back', '', '', true)}</div>
@@ -2289,6 +2766,8 @@ async function act(name, el) {
     return;
   }
   if (name === 'file') { const files = [...el.files]; if (files.length) await take(files); return; }
+  if (name === 'unlock') { const key = el.closest('.check-item').querySelector('.bk-key').value; if (key.trim()) await take(F.locked.map(x => x.f), key); return; }
+  if (name === 'unlocked') { F.locked = []; if (F.tables.length || F.bad.length) return match(++turn); F = { ...fresh(), forms: F.forms, tried: F.tried }; draw(); return; }
   if (name === 'retry') { F.asked.clear(); await match(++turn); return; }
   if (name === 'put') { if (savingEntry) return; savingEntry = true; el.disabled = true; try { await put(); } finally { savingEntry = false; if (F && F.step === 'check') draw(); } return; }
   if (name === 'acct') {
@@ -2349,11 +2828,14 @@ async function pickName(el, id) {
   F.names.set(id, hit);
   return match(++turn);
 }
-const leave = () => !F || F.step !== 'check' || !F.parts.length || confirm('파일을 앱에 넣지 않고 닫을까요?');
+const leave = () => !F || !(F.step === 'check' ? F.parts : F.step === 'lock' ? F.tables : []).length || confirm('파일을 앱에 넣지 않고 닫을까요?');
 const CSS = `.bk-warn { border-color: var(--gold); }
 .check-btns .bk-in { flex: 1 1 110px; min-width: 0; font: 600 14px var(--sans); padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border2); background: var(--bg2); color: var(--text); }
 .check-btns .bk-in::placeholder { font-weight: 400; color: var(--text3); }
 .check-btns select { max-width: 100%; }
+.check-btns .bk-key { flex-basis: 100%; font-size: 16px; padding: 10px 12px; -webkit-text-security: disc; }
+.check-btns .bk-key.bk-shown, .check-btns .bk-key::placeholder { -webkit-text-security: none; }
+.bk-peek { display: flex; align-items: center; gap: 5px; margin-left: auto; font-size: 12px; color: var(--text2); cursor: pointer; }
 .bk-date { font: 400 12px var(--sans); padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border2); background: var(--bg2); color: var(--text); }
 .bk-line { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 12px; line-height: 1.5; color: var(--text2); }
 .bk-line > span:first-child { min-width: 0; }
