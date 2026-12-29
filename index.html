@@ -141,6 +141,13 @@ main { max-width: 1800px; margin: 0 auto; padding: 20px 16px calc(84px + env(saf
   overflow: hidden;
 }
 .card-value.sm { font-size: 18px; }
+/* 반쪽 카드: 큰 금액은 칸에 맞게 글자를 줄인다 (--em = 그 금액의 너비, 글자 크기의 몇 배인지) */
+#net-card, #pnl-card { container-type: inline-size; }
+#net-card .card-value, #pnl-card .card-value { font-size: min(18px, calc(100cqw / var(--em, 8))); }
+#net-card .card-sub { word-break: keep-all; }
+#net-card .tax-line { flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; }
+.card-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+.card-top .card-label, .card-top .card-sub { margin: 0; }
 .card-value.lg { font-size: 28px; }
 .card-value.up { color: var(--up); }
 .card-value.down { color: var(--down); }
@@ -643,23 +650,20 @@ input[data-ya]::placeholder { font-size: 11px; }
       <div class="card-value lg" id="s-today" style="margin-top:2px">—</div>
       <div class="day-parts" id="s-time"></div>
     </div>
-    <div class="card" id="eval-card" style="cursor:pointer" onclick="openChartModal()">
-      <div class="card-label">평가 총액</div>
-      <div class="card-value sm" id="s-eval">—</div>
-      <div class="card-sub" id="s-cost">—</div>
+    <div class="card" id="net-card" style="cursor:pointer" onclick="openJournalModal()" hidden>
+      <div class="card-label">세후 실제 손익</div>
+      <div class="card-value sm" id="s-net">—</div>
+      <div class="card-sub" id="s-net-cut"></div>
     </div>
     <div class="card" id="pnl-card" style="transition:background 0.3s;cursor:pointer" onclick="openJournalModal()">
       <div class="card-label">총 손익</div>
       <div class="card-value sm" id="s-pnl">—</div>
       <div class="card-sub" id="s-pct">—</div>
     </div>
-    <button class="card summary-wide div-card" onclick="openDividends()"><span><span id="div-year">배당금</span> <b id="div-total">—</b></span><span class="div-add" id="div-add">＋ 넣기</span></button>
-  </div>
-
-  <!-- 상태 바 -->
-  <div class="status-bar" style="cursor:pointer" onclick="refreshAll()">
-    <span class="st-label">갱신 <span class="st-val" id="update-time">—</span></span>
-    <span id="status-txt" style="color:var(--text3);font-size:11px"></span>
+    <div class="card summary-wide" id="eval-card" style="cursor:pointer" onclick="openChartModal()">
+      <div class="card-top"><div class="card-label">평가 총액</div><div class="card-sub" id="s-cost">—</div></div>
+      <div class="card-value" id="s-eval">—</div>
+    </div>
   </div>
 
   <!-- 시장 지표 -->
@@ -715,6 +719,15 @@ input[data-ya]::placeholder { font-size: 11px; }
       <div class="investor-card" id="iflow-005380" onclick="openInvestorFlowDetail('005380')"><div class="investor-card-name">현대차</div><div style="font-size:10px;color:var(--text3);margin-top:4px">로딩…</div></div>
       <div class="investor-card unl-card" id="unl-card" onclick="openUnlisted()"></div>
     </div>
+  </div>
+
+  <!-- 배당금, 시세를 받은 시각 (왼쪽 열의 맨 아래) -->
+  <div class="summary-row">
+    <button class="card summary-wide div-card" onclick="openDividends()"><span><span id="div-year">배당금</span> <b id="div-total">—</b></span><span class="div-add" id="div-add">＋ 넣기</span></button>
+  </div>
+  <div class="status-bar" style="cursor:pointer" onclick="refreshAll()">
+    <span class="st-label">갱신 <span class="st-val" id="update-time">—</span></span>
+    <span id="status-txt" style="color:var(--text3);font-size:11px"></span>
   </div>
 
   <!-- 종목 리스트 -->
@@ -3749,6 +3762,8 @@ function markDayMode() {
   for (const b of document.querySelectorAll('[data-day-mode]')) b.classList.toggle('on', b.dataset.dayMode === dayMode);
 }
 
+// 반쪽 카드의 금액. 글자 너비는 숫자·부호 0.57, '원' 1
+const half = (el, text) => { el.textContent = text; el.style.setProperty('--em', (text.length * 0.57 + 0.5).toFixed(2)); };
 function renderSummary() {
   let totalCost = 0, totalEval = 0, hasP = false;
   for (const s of pf) {
@@ -3778,7 +3793,7 @@ function renderSummary() {
 
   // 총 손익 카드
   const pe = document.getElementById('s-pnl');
-  pe.textContent = hasP ? fmtSign(gain) + '원' : '—';
+  half(pe, hasP ? fmtSign(gain) + '원' : '—');
   pe.className = 'card-value sm ' + (gain >= 0 ? 'up' : 'down');
   document.getElementById('s-pct').textContent = hasP ? `(${fmtPct(gainPct)})` : '';
   const pnlCard = document.getElementById('pnl-card');
@@ -3802,7 +3817,7 @@ function renderSummary() {
   // 전체 금년 손익
   const area = document.getElementById('account-summary-area');
   if (area) {
-    let html = '';
+    let html = '', net = null;   // net = 세후 실제 손익 { gain, cut: 뺀 것들 }
     const ygResult = calcYearGain();
     if (ygResult) {
       const { yearGain, acctMap } = ygResult;
@@ -3830,9 +3845,8 @@ function renderSummary() {
       // 배당금이 금융소득종합과세 기준을 넘은 해는 5월에 더 낼 세금도 뺀다
       const dues = taxNow(), noOther = dues.find(t => t.tax === null), dueSum = noOther ? 0 : dues.reduce((n, t) => n + t.tax, 0);
       const netGain = yearGain - totalFee - totalTax - dueSum;
-      const netCls = netGain >= 0 ? 'up' : 'down';
 
-      html = `<div class="summary-row" style="margin-bottom:6px">
+      html = `<div class="summary-row">
         <div class="year-card-hero summary-wide" style="transition:background 0.3s,border-color 0.3s;background:${bg};border-color:${borderClr};cursor:pointer" onclick="openJournalModal()">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <div style="min-width:0">
@@ -3848,25 +3862,8 @@ function renderSummary() {
           </div>
         </div>
       </div>`;
-      if (totalFee > 0 || totalTax > 0 || dues.length) {
-        html += `<div class="summary-row" style="margin-bottom:8px">
-          <div class="card summary-wide" style="background:var(--bg2);border:1px solid var(--border);padding:12px 18px;cursor:pointer" onclick="openJournalModal()">
-            <div style="display:flex;align-items:baseline;justify-content:space-between">
-              <div>
-                <div class="card-label" style="margin-bottom:2px">세후 실제 손익</div>
-                <div class="card-value sm ${netCls}">${fmtSign(Math.round(netGain))}원</div>
-              </div>
-              <div style="text-align:right;font-family:var(--mono);font-size:11px;color:var(--text3)">
-                ${totalFee > 0 ? '<div>수수료 -' + fmt(Math.round(totalFee)) + '원</div>' : ''}
-                ${totalTax > 0 ? '<div>세금 -' + fmt(Math.round(totalTax)) + '원</div>' : ''}
-              </div>
-            </div>
-            ${dues.length ? `<button class="tax-line" onclick="event.stopPropagation();openDividends(${(noOther || dues[dues.length - 1]).year},true)"><span>배당 종합과세${noOther ? '' : ' (예상)'}</span><span>${noOther ? '다른 소득을 넣으면 계산' : `${dueSum ? '-' : ''}${fmt(dueSum)}원`} ›</span></button>` : ''}
-          </div>
-        </div>`;
-      } else {
-        html += '<div style="margin-bottom:4px"></div>';
-      }
+      const cuts = [['수수료', totalFee], ['세금', totalTax]].filter(c => c[1] > 0);
+      net = { gain: netGain, cut: (cuts.map(([name, v]) => `<div>${name} -${fmt(Math.round(v))}원</div>`).join('') || (dues.length ? '' : '뺄 수수료·세금 없음')) + (dues.length ? `<button class="tax-line" onclick="event.stopPropagation();openDividends(${(noOther || dues[dues.length - 1]).year},true)"><span>배당 종합과세${noOther ? '' : ' (예상)'}</span><span>${noOther ? '다른 소득을 넣으면 계산' : `${dueSum ? '-' : ''}${fmt(dueSum)}원`} ›</span></button>` : '') };
     } else if (yearAccounts.length === 0) {
       html = `<div class="summary-row" style="margin-bottom:8px">
         <div class="year-card-hero summary-wide" style="background:var(--bg2);border-color:var(--border);cursor:pointer" onclick="openJournalModal()">
@@ -3877,6 +3874,13 @@ function renderSummary() {
       </div>`;
     }
     area.innerHTML = settleBanner() + keyBanner() + unlBanner() + divBanner() + html;
+    // 손익 계좌가 없으면 세후 실제 손익을 알 수 없으므로 총 손익을 한 줄로 넓힌다
+    const card = document.getElementById('net-card'), value = document.getElementById('s-net');
+    card.hidden = !yearAccounts.length;
+    pnlCard.classList.toggle('summary-wide', card.hidden);
+    half(value, net ? fmtSign(Math.round(net.gain)) + '원' : '—');
+    value.className = 'card-value sm ' + (!net ? '' : net.gain >= 0 ? 'up' : 'down');
+    document.getElementById('s-net-cut').innerHTML = net ? net.cut : '';
   }
 }
 
