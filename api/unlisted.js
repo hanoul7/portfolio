@@ -1,7 +1,8 @@
 // 비상장 주식의 하루 기준가 (두나무 등)
 // GET /api/unlisted?codes=389930[,458860][&fresh=1]
-// 응답: { quotes: { "389930": { name, price, date, closes: {"YYYY-MM-DD": 기준가}, last?: {price, at}, src } | {error} } }
-//   기준가 = 그날 체결된 거래의 평균 가격. 하루 한 번, 오후 5시 40분쯤 정해진다. last = 오늘 마지막 체결가 (참고용)
+// 응답: { quotes: { "389930": { name, price, date, closes: {"YYYY-MM-DD": 기준가}, last?: {price, at}, now?: {price, at}, src } | {error} } }
+//   기준가 = 그날 체결된 거래의 평균 가격. 영업일마다 한 번, 장(오전 7시~오후 7시)이 끝나는 오후 7시쯤 정해진다
+//   last = 마지막 체결가, now = 장중에만 있는 '오늘 그때까지의 평균' (둘 다 참고용)
 // 네이버페이 비상장(옛 증권플러스 비상장)의 종목 페이지에서 1년치를 읽고, 안 되면 한국경제의 비상장 시세표에서 하루치만 읽는다
 
 const cache = new Map();
@@ -35,10 +36,12 @@ export function readPage(html, code) {
   const closes = {}, put = rows => { for (const x of rows || []) if (x && isDay(x.date) && x.price > 0 && x.isPriceExist !== false) closes[x.date] = x.price; };
   put((of('dailyBasePriceLineChart', code, '1y') || {}).data);
   put((of('dailyPriceHistories', code) || {}).dailyPriceHistories);
-  const stock = (of('stockDetail', code) || {}).stock || {}, date = Object.keys(closes).sort().pop();
+  const detail = of('stockDetail', code) || {}, stock = detail.stock || {}, clock = detail.marketStatus || {}, date = Object.keys(closes).sort().pop();
   if (!date || String(stock.code) !== code) throw new Error('no data');
   const trade = ((of('tradeCompleteHistories', code) || {}).tradeCompleteHistories || [])[0];
-  return { name: stock.name, price: closes[date], date, closes, ...(trade && trade.price > 0 && trade.tradedAt && { last: { price: trade.price, at: trade.tradedAt } }), src: 'npay' };
+  const sold = trade && trade.price > 0 && trade.tradedAt, day = sold ? trade.tradedAt.slice(0, 10) : '';
+  const open = clock.status === 'OPEN' && /^\d\d:\d\d$/.test(clock.displayText) && stock.currentPrice > 0 && isDay(day) && !closes[day];   // 오늘 체결이 있고 아직 장중
+  return { name: stock.name, price: closes[date], date, closes, ...(sold && { last: { price: trade.price, at: trade.tradedAt } }), ...(open && { now: { price: stock.currentPrice, at: `${day}T${clock.displayText}:00+09:00` } }), src: 'npay' };
 }
 
 // 한국경제 시세표: <span class="txt-date">2026.12.28</span> … <tr data-name="두나무" data-price="128000" …> … ustock.naver.com/stock/389930

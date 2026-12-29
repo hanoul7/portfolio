@@ -717,7 +717,7 @@ input[data-ya]::placeholder { font-size: 11px; }
       <div class="investor-card" id="iflow-005930" onclick="openInvestorFlowDetail('005930')"><div class="investor-card-name">삼성전자</div><div style="font-size:10px;color:var(--text3);margin-top:4px">로딩…</div></div>
       <div class="investor-card" id="iflow-000660" onclick="openInvestorFlowDetail('000660')"><div class="investor-card-name">SK하이닉스</div><div style="font-size:10px;color:var(--text3);margin-top:4px">로딩…</div></div>
       <div class="investor-card" id="iflow-005380" onclick="openInvestorFlowDetail('005380')"><div class="investor-card-name">현대차</div><div style="font-size:10px;color:var(--text3);margin-top:4px">로딩…</div></div>
-      <div class="investor-card unl-card" id="unl-card" onclick="openUnlisted()"></div>
+      <div class="investor-card unl-card" id="unl-card" onclick="openUnlisted(true)"></div>
     </div>
   </div>
 
@@ -3334,13 +3334,13 @@ function openInvestorFlowDetail(code) {
 function closeInvestorFlowDetail() { document.getElementById('investor-flow-modal').classList.remove('open'); }
 
 // ── 비상장 주식 시세 ──
-// 종목코드가 없는 비상장 주식도 네이버페이 비상장(옛 증권플러스 비상장)에서 거래되는 것은 기준가를 받는다. 기준가 = 그날 거래의 평균으로, 평일 오후 5시 40분쯤 한 번 나온다.
+// 종목코드가 없는 비상장 주식도 네이버페이 비상장(옛 증권플러스 비상장)에서 거래되는 것은 기준가를 받는다. 기준가 = 그날 거래의 평균으로, 영업일(장은 오전 7시~오후 7시)마다 오후 7시쯤 한 번 나온다.
 // 하루 한 번 뒤에서 받아 이 기기에 적어 두므로 다른 시세를 기다리게 하지 않는다. 받지 못하면 전에 받은 값을 날짜와 함께 그대로 쓴다
 const UNLISTED = new Map(Object.entries({ 두나무: '389930', 무신사: '458860', 야놀자: '350920', 컬리: '408480', 오아시스: '370190', 빗썸: '341650', 넷마블몬스터: '214490', 셀메드: '238930', 케이솔루션: '413490', 에너진: '403680', 메타빌드: '469270', 오리온이엔씨: '416920', 에스엠랩: '419350', 에코윈: '149990', 아이월드제약: '323530', 솔젠트: '145730' }));
-const DUNAMU = { market: 'MANUAL', name: '두나무' }, UNL_OPEN = 17 * 60 + 45;
+const DUNAMU = { market: 'MANUAL', name: '두나무' }, UNL_OPEN = 19 * 60 + 10;
 const plainName = s => normName(s).replace(/주식회사|㈜|비상장(주식)?|\([^)]*\)/g, '');   // '두나무(주)', '주식회사 두나무', '두나무 비상장' → '두나무'
 const unlistedOf = s => s.market === 'MANUAL' ? UNLISTED.get(plainName(s.name)) || UNLISTED.get(plainName(s.ticker)) || '' : '';
-let unl = { at: 0, q: {} }, unlJob = false, unlTried = 0, unlFail = false;   // at = 마지막으로 받은 때, q = { 코드: { date, closes: {날짜: 기준가}, last: {price, at} } }
+let unl = { at: 0, q: {} }, unlJob = false, unlTried = 0, unlFail = false;   // at = 마지막으로 받은 때, q = { 코드: { date, closes: {날짜: 기준가}, last: 마지막 거래 {price, at}, now: 장중에 받은 그때까지의 평균 {price, at} } }
 try { const v = JSON.parse(localStorage.getItem('pf_unlisted')); if (v && v.q) unl = v; } catch(e) {}
 const unlCodes = () => [...new Set([DUNAMU, ...pf].map(unlistedOf).filter(Boolean))];
 function unlPx(s) {
@@ -3349,23 +3349,24 @@ function unlPx(s) {
   const today = kstDay(), days = Object.keys(q.closes).sort(), day = days.pop(), price = q.closes[day], prev = q.closes[days.pop()] || price;
   return { priceKrw: price, priceLocal: price, prevClose: prev, day, midnight: day === today ? prev : price, today, auto: true, name: s.name };
 }
-// 오늘 아직 받지 않았거나, 오늘 기준가가 나올 때가 지났는데 아직 없으면 받을 때다 (실패하면 10분 뒤, 아직 나오지 않았으면 한 시간 뒤에 다시)
+// 오늘 아직 받지 않았거나, 오늘 기준가가 나올 때가 지났는데 아직 없으면 받을 때다 (실패하면 10분 뒤, 아직 나오지 않았으면 30분 뒤에 다시)
+const unlOut = () => { const t = new Date(Date.now() + 9 * 3600e3); return t.getUTCDay() % 6 > 0 && t.getUTCHours() * 60 + t.getUTCMinutes() >= UNL_OPEN; };   // 오늘 기준가가 나올 때가 지났는지
 function unlDue() {
-  const now = Date.now(), today = kstDay(), t = new Date(now + 9 * 3600e3), evening = t.getUTCDay() % 6 && t.getUTCHours() * 60 + t.getUTCMinutes() >= UNL_OPEN;
+  const now = Date.now(), today = kstDay();
   if (unlJob || now - unlTried < 600e3) return false;
-  return kstDay(unl.at) !== today || (now - unl.at > 3600e3 && unlCodes().some(c => !unl.q[c] || (evening && unl.q[c].date < today)));
+  return kstDay(unl.at) !== today || (now - unl.at > 1800e3 && unlCodes().some(c => !unl.q[c] || (unlOut() && unl.q[c].date < today)));
 }
 async function checkUnlisted(fresh) {
   if (unlJob) return;
   unlJob = true;
   unlTried = Date.now();
   renderUnlisted();
-  const codes = unlCodes(), d = await within(fetch(`/api/unlisted?codes=${codes.join(',')}${fresh ? '&fresh=1' : ''}`).then(r => r.json()).catch(() => null), 25000);
+  const codes = unlCodes(), d = await within(fetch(`/api/unlisted?codes=${codes.join(',')}${fresh || unlOut() ? '&fresh=1' : ''}`).then(r => r.json()).catch(() => null), 25000);
   const got = Object.entries((d && d.quotes) || {}).filter(([, q]) => q && q.price > 0 && q.date && q.closes);
   for (const [code, q] of got) {
     const was = unl.q[code];
     if (was && was.date > q.date) continue;
-    unl.q[code] = { date: q.date, closes: Object.fromEntries(Object.entries({ ...(was && was.closes), ...q.closes }).sort().slice(-60)), ...(q.last && { last: q.last }) };
+    unl.q[code] = { date: q.date, closes: Object.fromEntries(Object.entries({ ...(was && was.closes), ...q.closes }).sort().slice(-60)), ...(q.last && { last: q.last }), ...(q.now && { now: q.now }) };
   }
   unlJob = false;
   unlFail = got.length < codes.length;
@@ -3385,10 +3386,11 @@ function renderUnlisted() {
     ${mine.length ? `<div class="unl-mine"><span>보유 ${fmtQty(sum(s => s.qty), 'MANUAL')}</span>${p ? fmt(sum(s => (manualPx(s) || p).priceKrw * s.qty)) + '원' : ''}</div>` : ''}
     <button class="unl-btn" title="기준가 다시 받기" onclick="event.stopPropagation();checkUnlisted(true)"${unlJob ? ' disabled' : ''}>↻</button>`;
 }
-function openUnlisted() {
-  const code = unlistedOf(DUNAMU), q = unl.q[code], days = q ? Object.keys(q.closes).sort().reverse() : [], td = 'padding:5px 10px;text-align:right';
+function openUnlisted(tapped) {
+  if (tapped && !unlJob && Date.now() - Math.max(unl.at, unlTried) > 600e3) checkUnlisted();   // 받은 지 오래됐으면 열면서 새로 받는다
+  const code = unlistedOf(DUNAMU), q = unl.q[code], when = at => at.slice(5, 16).replace('-', '/').replace('T', ' '), now = q && q.now && !q.closes[q.now.at.slice(0, 10)] ? q.now : null, days = q ? Object.keys(q.closes).sort().reverse() : [], td = 'padding:5px 10px;text-align:right';
   document.getElementById('investor-flow-content').innerHTML = `<div class="modal-title" id="unl-detail" style="margin-bottom:8px">두나무 <span style="font-size:11px;color:var(--text3);font-weight:400">비상장</span></div>
-    <div class="check-help">네이버페이 비상장(옛 증권플러스 비상장)의 기준가입니다. 그날 거래된 가격의 평균으로 평일 오후 5시 40분쯤 한 번 나오고, 앱이 하루 한 번 알아서 받습니다.${q && q.last ? `<br>마지막 거래 ${fmt(q.last.price)}원 (${q.last.at.slice(5, 16).replace('-', '/').replace('T', ' ')}) — 참고용이고 평가에는 쓰지 않습니다.` : ''}</div>
+    <div class="check-help">네이버페이 비상장(옛 증권플러스 비상장)의 기준가입니다. 그날 거래된 가격의 평균으로 영업일 오후 7시쯤 한 번 나오고, 앱이 하루 한 번 알아서 받습니다.${now ? `<br><b>${when(now.at)}까지의 평균 ${fmt(now.price)}원</b> ${chgHtml(now.price, q.closes[days[0]], 'font-size:12px')} — 저녁에 기준가로 정해지면 평가에 반영합니다.` : ''}${q && q.last ? `<br>마지막 거래 ${fmt(q.last.price)}원 (${when(q.last.at)}) — 참고용이고 평가에는 쓰지 않습니다.` : ''}</div>
     <div class="check-btns" style="margin-bottom:10px"><button class="main" onclick="checkUnlisted(true)"${unlJob ? ' disabled' : ''}>${unlJob ? '받는 중…' : '↻ 지금 다시 받기'}</button><button onclick="window.open('https://ustock.naver.com/stock/${code}', '_blank', 'noopener')">공식 페이지 보기</button></div>
     ${unlFail && !unlJob ? '<div class="check-item">새 기준가를 받지 못했습니다. 잠시 뒤에 다시 받아 주세요. 그때까지는 아래의 마지막 기준가로 계산합니다.</div>' : ''}
     ${days.length ? `<div style="border:1px solid var(--border);border-radius:8px;overflow:hidden"><table style="width:100%;border-collapse:collapse;font:400 12px var(--mono)">
