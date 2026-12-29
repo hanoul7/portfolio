@@ -1,0 +1,2202 @@
+// 증권사 파일(거래내역·잔고) 넣기. 📔 일지에서 '증권사 파일 올리기'를 누르면 불러온다
+const broker = (() => {
+'use strict';
+// ── 1. 파일 읽기 ──
+// 어떤 형식이든 [{ name, rows: [[칸, …], …] }]로 만든다. 칸은 숫자이거나 글자이고, 날짜는 'YYYY-MM-DD' 글자, 빈 칸은 ''
+// 엑셀(xlsx), 옛 엑셀(xls), CSV·TXT, 확장자만 xls인 HTML 표와 XML 표를 읽는다
+const fail = say => Object.assign(new Error(say), { say });
+const u16 = (b, p) => b[p] | b[p + 1] << 8, u32 = (b, p) => (u16(b, p) | u16(b, p + 2) << 16) >>> 0;
+const f64 = (b, p) => new DataView(b.buffer, b.byteOffset + p, 8).getFloat64(0, true);
+const MAX_BYTES = 80e6;
+
+async function readBook(b, depth = 0) {
+  const head = [...b.subarray(0, 12)].map(x => x.toString(16).padStart(2, '0')).join('');
+  if (!b.length) throw fail('빈 파일입니다');
+  if (head.startsWith('504b0304')) return readZip(b, depth);
+  if (head.startsWith('d0cf11e0a1b11ae1')) return readOle(b);
+  if (/^09(00|02|04|08)..00/.test(head)) return readXls(b);
+  if (head.startsWith('25504446')) throw fail('PDF는 읽지 못합니다. 증권사 화면에서 엑셀이나 CSV로 저장해 주세요');
+  if (/^(ffd8ff|89504e47|47494638|52494646|.{8}66747970)/.test(head)) throw fail("사진은 여기에서 읽지 못합니다. '+ 거래 기록'의 스크린샷 불러오기를 써 주세요");
+  const text = decode(b);
+  if ((text.slice(0, 2000).match(/[\u0000-\u0008\u000e-\u001f\ufffd]/g) || []).length > 20) throw fail('알아볼 수 없는 파일입니다. 엑셀이나 CSV로 저장해 주세요');
+  if (/<(\w+:)?Workbook[\s>]/i.test(text.slice(0, 3000))) return readXmlBook(text);
+  if (/<table[\s>]/i.test(text)) return readHtml(text);
+  return [{ name: '', rows: splitText(text) }];
+}
+// 글자표: UTF-8이 아니면 한국 증권사 프로그램이 쓰는 CP949로 본다
+function decode(b) {
+  if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(b);
+  if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(b);
+  if (b.length > 3 && !b[1] && !b[3] && b[0] && b[2]) return new TextDecoder('utf-16le').decode(b);
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(b); } catch (e) { return new TextDecoder('euc-kr').decode(b); }
+}
+const tidy = s => String(s).replace(/[\u00a0\u3000]/g, ' ').replace(/\r\n?/g, '\n').replace(/^="(.*)"$/s, '$1').replace(/^'(?=\d)/, '').replace(/[ \t]*\n[ \t]*/g, '\n').trim();
+
+// 쉼표·탭으로 나눈 글. 따옴표 안의 쉼표와 줄바꿈은 그대로 둔다
+function splitBy(text, sep) {
+  const rows = [];
+  let row = [], cell = '', quoted = false, start = true;
+  const end = () => { row.push(tidy(cell)); cell = ''; start = true; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c !== '"') cell += c; else if (text[i + 1] === '"') { cell += '"'; i++; } else quoted = false;
+    } else if (c === '"' && (start || cell === '=')) { quoted = true; if (cell === '=') cell = ''; start = false; }
+    else if (c === sep) end();
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; end(); rows.push(row); row = []; }
+    else { cell += c; start = false; }
+  }
+  if (cell || row.length) { end(); rows.push(row); }
+  return rows;
+}
+function splitText(text) {
+  text = text.replace(/^\ufeff/, '');
+  let best = { score: 3, rows: null };
+  for (const sep of ['\t', ',', ';', '|']) {
+    const rows = splitBy(text, sep), n = {};
+    for (const r of rows.slice(0, 400)) if (r.length > 1) n[r.length] = (n[r.length] || 0) + 1;
+    // 칸 수가 같은 줄이 많을수록 그 글자로 나눈 표다
+    const score = Math.max(0, ...Object.entries(n).map(([w, c]) => Math.min(+w, 12) * c));
+    if (score > best.score * (best.rows ? 1.05 : 1)) best = { score, rows };
+  }
+  return best.rows || text.split(/\r\n?|\n/).map(l => l.trim().split(/ {2,}/).map(tidy));
+}
+
+// 표의 칸을 자리(줄, 칸)에 놓는다. 합쳐진 칸은 같은 값으로 채운다
+function grid() {
+  const rows = [];
+  return {
+    rows,
+    set(r, c, v) { if (r < 200000 && c < 400) (rows[r] || (rows[r] = []))[c] = v; },
+    fill(r1, r2, c1, c2) {
+      const v = (rows[r1] || [])[c1];
+      if (v === undefined || v === '' || r2 - r1 > 2000 || c2 - c1 > 400) return;
+      for (let r = r1; r <= r2; r++) for (let c = c1; c <= c2; c++) if ((rows[r] || [])[c] === undefined || rows[r][c] === '') this.set(r, c, v);
+    },
+    done(name) {
+      const width = rows.reduce((n, r) => Math.max(n, r ? r.length : 0), 0);
+      return { name, rows: Array.from(rows, r => Array.from({ length: width }, (_, c) => r && r[c] !== undefined ? r[c] : '')) };
+    },
+  };
+}
+const xml = s => new DOMParser().parseFromString(s, 'text/xml');
+const tags = (n, t) => [...n.getElementsByTagNameNS('*', t)];
+const attr = (n, k) => { for (const a of n.attributes) if (a.localName === k) return a.value; return null; };
+
+function readHtml(text) {
+  const doc = new DOMParser().parseFromString(text, 'text/html'), out = [];
+  for (const table of doc.querySelectorAll('table')) {
+    if (table.querySelector('table')) continue;
+    const g = grid(), used = new Set();
+    [...table.rows].forEach((tr, r) => {
+      let c = 0;
+      for (const td of tr.cells) {
+        while (used.has(r + ',' + c)) c++;
+        td.querySelectorAll('br').forEach(x => x.replaceWith('\n'));
+        const w = Math.min(td.colSpan || 1, 100), h = Math.min(td.rowSpan || 1, 2000), exact = td.getAttribute('x:num');
+        g.set(r, c, exact && isFinite(exact) ? +exact : tidy(td.textContent.replace(/[ \t]+/g, ' ')));
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) used.add((r + y) + ',' + (c + x));
+        if (w > 1 || h > 1) g.fill(r, r + h - 1, c, c + w - 1);
+        c += w;
+      }
+    });
+    if (g.rows.length) out.push(g.done(''));
+  }
+  // 제목 표와 내용 표가 따로인 화면도 있다 → 모두 이어 붙인 것도 후보로 둔다
+  if (out.length > 1) out.push({ name: '', rows: out.flatMap(t => t.rows), joined: true });
+  return out;
+}
+function readXmlBook(text) {
+  const doc = xml(text), kinds = new Map(tags(doc, 'Style').map(s => { const f = tags(s, 'NumberFormat')[0], code = f && attr(f, 'Format') || ''; return [attr(s, 'ID'), /date/i.test(code) ? 'date' : /time/i.test(code) ? 'time' : dateKind(0, code)]; }));
+  return tags(doc, 'Worksheet').map(sheet => {
+    const g = grid();
+    let r = -1;
+    for (const row of tags(sheet, 'Row')) {
+      r = attr(row, 'Index') ? +attr(row, 'Index') - 1 : r + 1;
+      let c = -1;
+      for (const cell of row.children) {
+        if (cell.localName !== 'Cell') continue;
+        c = attr(cell, 'Index') ? +attr(cell, 'Index') - 1 : c + 1;
+        const d = tags(cell, 'Data')[0], type = d && attr(d, 'Type'), v = d ? d.textContent : '';
+        g.set(r, c, type === 'Number' && v !== '' && isFinite(v) ? (kinds.get(attr(cell, 'StyleID')) ? serialDay(+v, kinds.get(attr(cell, 'StyleID'))) : +v) : type === 'DateTime' ? v.replace('T00:00:00.000', '').replace('T', ' ').slice(0, 19) : tidy(v));
+        const right = +attr(cell, 'MergeAcross') || 0, down = +attr(cell, 'MergeDown') || 0;
+        if (right || down) g.fill(r, r + down, c, c + right);
+        c += right;
+      }
+    }
+    return g.done(attr(sheet, 'Name') || '');
+  });
+}
+
+// ── 엑셀의 날짜 ── 숫자로 저장돼 있어 칸의 서식을 보고 날짜인지 안다
+const DATE_IDS = new Set([14, 15, 16, 17, 22, 27, 28, 29, 30, 31, 36, 50, 51, 52, 53, 54, 57, 58]), TIME_IDS = new Set([18, 19, 20, 21, 32, 33, 34, 35, 45, 46, 47, 55, 56]);
+function dateKind(id, code) {
+  if (code === undefined) return DATE_IDS.has(id) ? 'date' : TIME_IDS.has(id) ? 'time' : '';
+  const s = code.split(';')[0].replace(/"[^"]*"|\\.|\[(?!h|m|s)[^\]]*\]|_.|\*.|AM\/PM|A\/P/gi, '');
+  return /[yd]/i.test(s) || /m.*[-./]|[-./].*m/i.test(s) ? 'date' : /[hs]/i.test(s) ? 'time' : '';
+}
+function serialDay(v, kind, d1904) {
+  const t = new Date(Math.round((v + (d1904 ? 1462 : 0) - 25569) * 86400) * 1000);
+  if (isNaN(t)) return v;
+  const iso = t.toISOString();
+  return kind === 'time' && v < 1 ? iso.slice(11, 19) : v % 1 ? iso.slice(0, 19).replace('T', ' ') : iso.slice(0, 10);
+}
+
+// ── xlsx ── 압축을 풀어 XML을 읽는다
+function zipList(b) {
+  let e = b.length - 22;
+  while (e >= 0 && e > b.length - 70000 && u32(b, e) !== 0x06054b50) e--;
+  if (e < 0 || u32(b, e) !== 0x06054b50) throw fail('파일이 온전하지 않습니다. 다시 내려받아 주세요');
+  const files = new Map();
+  for (let i = 0, p = u32(b, e + 16), n = u16(b, e + 10); i < n && u32(b, p) === 0x02014b50; i++) {
+    const how = u16(b, p + 10), size = u32(b, p + 20), full = u32(b, p + 24), at = u32(b, p + 42), len = u16(b, p + 28);
+    const name = new TextDecoder().decode(b.subarray(p + 46, p + 46 + len)).replace(/\\/g, '/');
+    if (u16(b, p + 8) & 1) throw fail('암호가 걸린 파일입니다. 암호를 풀고 다시 저장해 주세요');
+    files.set(name, async () => {
+      if (full > MAX_BYTES) throw fail('파일이 너무 큽니다. 기간을 나눠서 받아 주세요');
+      const from = at + 30 + u16(b, at + 26) + u16(b, at + 28), data = b.subarray(from, from + size);
+      if (how === 0) return data;
+      if (how !== 8) throw fail('읽을 수 없는 압축 방식입니다');
+      let unzip = null;
+      try { unzip = new DecompressionStream('deflate-raw'); } catch(e) {}   // 없거나, 있어도 이 방식은 모르는 옛 브라우저
+      if (!unzip) throw fail('이 브라우저에서는 xlsx를 읽지 못합니다. 브라우저를 새 버전으로 바꾸거나 CSV로 저장해 주세요');
+      return new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(unzip)).arrayBuffer());
+    });
+    p += 46 + len + u16(b, p + 30) + u16(b, p + 32);
+  }
+  return files;
+}
+async function readZip(b, depth) {
+  const files = zipList(b), names = [...files.keys()];
+  if (names.some(n => /^xl\/.*\.xml$/i.test(n))) return readXlsx(files);
+  if (names.some(n => /^xl\/.*\.bin$/i.test(n))) throw fail('xlsb 형식은 읽지 못합니다. 엑셀에서 xlsx로 다시 저장해 주세요');
+  const out = [];
+  if (!depth) for (const n of names) if (/\.(xlsx?|csv|txt|html?)$/i.test(n)) out.push(...await readBook(await files.get(n)(), 1));
+  if (!out.length) throw fail('압축 파일 안에서 엑셀이나 CSV를 찾지 못했습니다');
+  return out;
+}
+const colOf = ref => [...ref.replace(/[^A-Z]/g, '')].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
+async function readXlsx(files) {
+  const read = async k => files.has(k) ? new TextDecoder().decode(await files.get(k)()) : '';
+  const path = t => t.startsWith('/') ? t.slice(1) : ('xl/' + t).replace(/[^/]+\/\.\.\//g, '');
+  const bookName = files.has('xl/workbook.xml') ? 'xl/workbook.xml' : [...files.keys()].find(k => /^xl\/[^/]*workbook[^/]*\.xml$/i.test(k));
+  const book = xml(await read(bookName)), rels = tags(xml(await read(bookName.replace(/^xl\//, 'xl/_rels/') + '.rels')), 'Relationship').map(r => ({ id: attr(r, 'Id'), type: attr(r, 'Type') || '', to: path(attr(r, 'Target') || '') }));
+  const one = kind => (rels.find(r => r.type.endsWith('/' + kind)) || {}).to || '';
+  const d1904 = tags(book, 'workbookPr').some(x => /^(1|true)$/.test(attr(x, 'date1904') || ''));
+  const words = n => tidy(tags(n, 't').filter(t => t.parentNode.localName !== 'rPh').map(t => t.textContent).join(''));
+  const strings = one('sharedStrings') ? tags(xml(await read(one('sharedStrings'))), 'si').map(words) : [];
+  const styles = one('styles') ? xml(await read(one('styles'))) : null, codes = new Map(styles ? tags(styles, 'numFmt').map(f => [+attr(f, 'numFmtId'), attr(f, 'formatCode') || '']) : []);
+  const box = styles && tags(styles, 'cellXfs')[0], kinds = box ? tags(box, 'xf').map(x => { const id = +attr(x, 'numFmtId') || 0; return dateKind(id, codes.get(id)); }) : [];
+  const out = [];
+  for (const s of tags(book, 'sheet')) {
+    const rel = [...s.attributes].find(a => a.localName === 'id' && a.name !== 'id'), to = (rels.find(r => rel && r.id === rel.value) || {}).to;
+    if (!to || !files.has(to) || !/sheets?\//.test(to)) continue;
+    const doc = xml(await read(to)), g = grid();
+    let r = -1;
+    for (const row of tags(doc, 'row')) {
+      r = attr(row, 'r') ? +attr(row, 'r') - 1 : r + 1;
+      let c = -1;
+      for (const cell of row.children) {
+        if (cell.localName !== 'c') continue;
+        c = attr(cell, 'r') ? colOf(attr(cell, 'r')) : c + 1;
+        const t = attr(cell, 't') || 'n', kid = k => [...cell.children].find(x => x.localName === k), v = kid('v') ? kid('v').textContent : '';
+        const kind = kinds[+attr(cell, 's') || 0], n = Number(v);
+        g.set(r, c, t === 's' ? strings[+v] || '' : t === 'inlineStr' ? (kid('is') ? words(kid('is')) : '') : t === 'str' || t === 'd' ? tidy(v) : t === 'e' ? '' : v === '' || isNaN(n) ? tidy(v) : kind ? serialDay(n, kind, d1904) : n);
+      }
+    }
+    for (const m of tags(doc, 'mergeCell')) {
+      const [a, z] = (attr(m, 'ref') || '').split(':');
+      if (z) g.fill(+a.replace(/\D/g, '') - 1, +z.replace(/\D/g, '') - 1, colOf(a), colOf(z));
+    }
+    out.push(g.done(attr(s, 'name') || ''));
+  }
+  if (!out.length) throw fail('엑셀 안에 표가 없습니다');
+  return out;
+}
+
+// ── 옛 엑셀(xls) ── 복합 문서에서 Workbook을 꺼내 기록을 차례로 읽는다
+function readOle(b) {
+  const size = 1 << u16(b, 30), small = 1 << u16(b, 32), at = s => (s + 1) * size, END = 0xfffffffa;
+  if (size !== 512 && size !== 4096) throw fail('파일이 온전하지 않습니다. 다시 내려받아 주세요');
+  const long = p => p + 4 <= b.length ? u32(b, p) : 0xffffffff, list = [];
+  for (let i = 0; i < 109; i++) list.push(long(76 + i * 4));
+  for (let s = long(68), n = long(72); s < END && n-- > 0 && list.length < 1e6;) {
+    for (let i = 0; i < size / 4 - 1; i++) list.push(long(at(s) + i * 4));
+    s = long(at(s) + size - 4);
+  }
+  const fat = [];
+  for (const s of list) if (s < END) for (let i = 0; i < size / 4; i++) fat.push(long(at(s) + i * 4));
+  const chain = (s, table) => { const out = []; while (s < END && s < table.length && out.length <= table.length) { out.push(s); s = table[s]; } return out; };
+  const join = (parts, step, from) => {
+    const out = new Uint8Array(parts.length * step);
+    parts.forEach((p, i) => out.set(from(p), i * step));
+    return out;
+  };
+  const big = s => join(chain(s, fat), size, x => b.subarray(at(x), Math.min(at(x) + size, b.length)));
+  const dir = big(long(48)), items = [];
+  for (let p = 0; p + 128 <= dir.length; p += 128) {
+    const len = u16(dir, p + 64);
+    if (len < 2 || len > 64) continue;
+    items.push({ name: new TextDecoder('utf-16le').decode(dir.subarray(p, p + len - 2)), root: dir[p + 66] === 5, start: u32(dir, p + 116), size: u32(dir, p + 120) });
+  }
+  if (items.some(x => /^Encrypt(ion|ed)/.test(x.name))) throw fail('암호가 걸린 엑셀 파일입니다. 암호를 풀고 다시 저장해 주세요');
+  const hit = items.find(x => /^workbook$/i.test(x.name)) || items.find(x => /^book$/i.test(x.name)), root = items.find(x => x.root);
+  if (!hit) throw fail('엑셀 파일이 아닙니다. 엑셀이나 CSV로 저장해 주세요');
+  if (hit.size >= u32(b, 56) || !root) return readXls(big(hit.start).subarray(0, hit.size));
+  const table = big(long(60)), mini = [], store = big(root.start);
+  for (let p = 0; p + 4 <= table.length; p += 4) mini.push(u32(table, p));
+  return readXls(join(chain(hit.start, mini), small, x => store.subarray(x * small, x * small + small)).subarray(0, hit.size));
+}
+function readXls(b) {
+  const recs = [];
+  for (let p = 0; p + 4 <= b.length;) {
+    const type = u16(b, p), len = u16(b, p + 2);
+    if (!type && !len) break;
+    recs.push({ at: p, type, d: b.subarray(p + 4, p + 4 + len) });
+    p += 4 + len;
+  }
+  const first = recs[0] || {}, ver = first.type === 0x809 ? (u16(first.d, 0) >= 0x600 ? 8 : 5) : { 0x409: 4, 0x209: 3, 0x009: 2 }[first.type];
+  if (!ver) throw fail('엑셀 파일이 아닙니다. 엑셀이나 CSV로 저장해 주세요');
+  let page = 'euc-kr', d1904 = false, strings = [];
+  const wide = new TextDecoder('utf-16le'), codes = new Map(), xfs = [], sheets = [];
+  const chars = (d, p, n, two) => two ? wide.decode(d.subarray(p, p + n * 2)) : Array.from(d.subarray(p, p + n), c => String.fromCharCode(c)).join('');
+  const old = d => { try { return new TextDecoder(page).decode(d); } catch (e) { return new TextDecoder('euc-kr').decode(d); } };
+  // 길이가 앞에 적힌 글자. n = 길이를 적은 바이트 수
+  const str = (d, p, n) => { const len = n === 1 ? d[p] : u16(d, p); return ver < 8 ? old(d.subarray(p + n, p + n + len)) : (f => chars(d, p + n + 1 + (f & 8 ? 2 : 0) + (f & 4 ? 4 : 0), len, f & 1))(d[p + n]); };
+  const rk = v => { const n = v & 2 ? v >> 2 : (() => { const w = new DataView(new ArrayBuffer(8)); w.setUint32(4, (v & 0xfffffffc) >>> 0, true); return w.getFloat64(0, true); })(); return v & 1 ? n / 100 : n; };
+
+  // 앞부분: 글자 목록, 서식, 시트 목록
+  if (ver >= 5) for (let i = 1, depth = 1; i < recs.length && depth; i++) {
+    const { type, d } = recs[i];
+    if (type === 0x809) depth++;
+    else if (type === 0x0a) depth--;
+    else if (type === 0x2f) throw fail('암호가 걸린 엑셀 파일입니다. 암호를 풀고 다시 저장해 주세요');
+    else if (type === 0x42) page = { 949: 'euc-kr', 1200: 'euc-kr', 932: 'shift_jis', 936: 'gbk', 1252: 'windows-1252', 65001: 'utf-8' }[u16(d, 0)] || 'euc-kr';
+    else if (type === 0x22) d1904 = u16(d, 0) === 1;
+    else if (type === 0x41e) codes.set(u16(d, 0), str(d, 2, ver < 8 ? 1 : 2));
+    else if (type === 0xe0) xfs.push(u16(d, 2));
+    else if (type === 0x85) sheets.push({ from: u32(d, 0), table: d[5] === 0, name: str(d, 6, 1) });
+    else if (type === 0xfc) {
+      const segs = [d];
+      while (recs[i + 1] && recs[i + 1].type === 0x3c) segs.push(recs[++i].d);
+      strings = readStrings(segs);
+    }
+  }
+  function readStrings(segs) {
+    const out = [], count = u32(segs[0], 4);
+    let s = 0, p = 8;
+    const byte = () => { while (s < segs.length && p >= segs[s].length) { s++; p = 0; } return s < segs.length ? segs[s][p++] : 0; };
+    const skip = n => { while (n > 0 && s < segs.length) { const m = Math.min(n, segs[s].length - p); p += m; n -= m; if (n) { s++; p = 0; } } };
+    while (out.length < count && (s < segs.length - 1 || p < segs[s].length)) {
+      let len = byte() | byte() << 8, text = '';
+      const f = byte(), runs = f & 8 ? byte() | byte() << 8 : 0, ext = f & 4 ? byte() | byte() << 8 | byte() << 16 | byte() << 24 : 0;
+      let two = f & 1;
+      while (len > 0 && s < segs.length) {
+        if (p >= segs[s].length) { s++; p = 0; if (s >= segs.length) break; two = segs[s][p++] & 1; }   // 다음 기록으로 넘어가면 글자 폭을 다시 적는다
+        const n = Math.min(len, two ? (segs[s].length - p) >> 1 : segs[s].length - p);
+        if (!n) break;
+        text += chars(segs[s], p, n, two);
+        p += two ? n * 2 : n;
+        len -= n;
+      }
+      skip(runs * 4 + ext);
+      out.push(tidy(text));
+    }
+    return out;
+  }
+
+  const readSheet = (i, name) => {
+    const g = grid(), style = ver === 2 ? 7 : 6;   // 줄 2, 칸 2, 서식 2(옛것은 3)
+    const kindOf = xf => ver === 2 || xfs[xf] === undefined ? '' : dateKind(xfs[xf], codes.get(xfs[xf]));
+    const put = (d, v, p = 0, col = u16(d, 2)) => { const kind = typeof v === 'number' && ver > 2 ? kindOf(u16(d, p || 4)) : ''; g.set(u16(d, 0), col, kind ? serialDay(v, kind, d1904) : v); };
+    let wait = null;
+    for (let depth = 1; i < recs.length && depth; i++) {
+      const { type, d } = recs[i];
+      if (type === 0x809 || (ver < 5 && [9, 0x209, 0x409].includes(type))) depth++;
+      else if (type === 0x0a) depth--;
+      else if (depth > 1) continue;
+      else if (type === 0x203 || type === 3) put(d, f64(d, style));
+      else if (type === 2 && ver === 2) put(d, u16(d, style));
+      else if (type === 0x27e) put(d, rk(u32(d, 6) | 0));
+      else if (type === 0xbd) for (let p = 4, c = u16(d, 2); p + 6 <= d.length - 2; p += 6, c++) put(d, rk(u32(d, p + 2) | 0), p, c);
+      else if (type === 0xfd) put(d, strings[u32(d, 6)] || '');
+      else if (type === 0x204 || type === 0xd6 || type === 4) put(d, tidy(str(d, style, ver === 2 ? 1 : 2)));
+      else if (type === 6 || type === 0x206 || type === 0x406) {
+        wait = null;
+        if (d[style + 6] !== 0xff || d[style + 7] !== 0xff) put(d, f64(d, style));
+        else if (d[style] === 0) wait = d;
+      } else if ((type === 0x207 || type === 7) && wait) { put(wait, tidy(str(d, 0, ver === 2 ? 1 : 2))); wait = null; }
+      else if (type === 0xe5) for (let n = 0; n < u16(d, 0); n++) g.fill(u16(d, 2 + n * 8), u16(d, 4 + n * 8), u16(d, 6 + n * 8), u16(d, 8 + n * 8));
+    }
+    return g.done(name);
+  };
+  if (ver < 5) return [readSheet(1, '')];
+  const starts = new Map(recs.map((x, i) => [x.at, i]));
+  return sheets.filter(s => s.table && starts.has(s.from)).map(s => readSheet(starts.get(s.from) + 1, s.name));
+}
+
+// ── 2. 칸 알아보기 ──
+// 제목 글자로 짐작한 뒤 '수량×단가=금액', '금액±수수료·세금=정산금액', '거래마다 잔고수량이 맞게 변하는지'로 검산해서 정한다.
+// 검산이 안 되면 AI에게 칸의 뜻만 물어보고, 그 답도 똑같이 검산한다 (숫자는 언제나 파일에서 그대로 읽는다)
+const flat = s => String(s ?? '').replace(/\s+/g, '').toLowerCase();
+const NUM = /^\(?([-+−–△]?)(?:us\$|usd|krw|[$₩￦])?([-−]?)(\d+(?:\.\d*)?|\.\d+)(?:원|주|좌|g|usd|krw|달러|%)?\)?$/i;
+function num(v) {
+  if (typeof v === 'number') return isFinite(v) ? v : null;
+  const s = String(v ?? '').replace(/[\s,]/g, ''), m = s.match(NUM);
+  return !m ? null : /[-−–△]/.test(m[1] + m[2]) || /^\(.*\)$/.test(s) ? -m[3] : +m[3];
+}
+const decimals = v => { const s = typeof v === 'number' ? String(Math.round(v * 1e6) / 1e6) : String(v ?? '').replace(/[^\d.]/g, ''), p = s.indexOf('.'); return p < 0 ? 0 : Math.min(6, s.length - p - 1); };
+const ymd = (y, m, d) => {
+  y = +y < 100 ? +y + 2000 : +y;
+  const t = new Date(Date.UTC(y, m - 1, d));
+  return y >= 1990 && y < 2100 && t.getUTCMonth() === m - 1 && t.getUTCDate() === +d ? t.toISOString().slice(0, 10) : '';
+};
+function dayOf(v) {
+  if (typeof v === 'number') return v % 1 === 0 && v > 19900000 && v < 21000000 ? ymd(Math.floor(v / 1e4), Math.floor(v / 100) % 100, v % 100) : v > 36525 && v < 73051 ? serialDay(Math.floor(v), 'date') : '';
+  const s = String(v ?? '').trim();
+  let m = s.match(/^(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})(?!\d)/) || s.match(/^(\d{4})(\d\d)(\d\d)(?:\d{6})?(?!\d)/) || s.match(/^'?(\d\d)\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})(?!\d)/);
+  if (m) return ymd(m[1], m[2], m[3]);
+  m = s.match(/^(\d{1,2})[-./](\d{1,2})[-./](\d{4})(?!\d)/);
+  return m ? ymd(m[3], m[1], m[2]) || ymd(m[3], m[2], m[1]) : '';
+}
+function timeOf(v) {
+  if (typeof v === 'number') return v % 1 === 0 && v >= 0 && v < 240000 && Math.floor(v / 100) % 100 < 60 && v % 100 < 60 ? String(v).padStart(6, '0').replace(/(\d\d)(\d\d)(\d\d)/, '$1:$2:$3') : '';
+  const s = String(v ?? ''), m = s.match(/(\d{1,2}):(\d\d)(?::(\d\d))?/) || s.match(/^(\d\d)(\d\d)(\d\d)$/) || s.match(/^\d{8}(\d\d)(\d\d)(\d\d)$/);
+  return m && +m[1] < 24 && +m[2] < 60 ? `${m[1].padStart(2, '0')}:${m[2]}:${m[3] || '00'}` : '';
+}
+
+// 제목 → 뜻. 위에서부터 먼저 맞는 것
+const HEADS = [
+  ['status', /상태|체결(구분|여부)|(정정|취소)[\/·]?(정정|취소)?(구분|여부|$)/],
+  ['x', /^(원?주문(번호|수량|단가|가격|금액|가$)|미체결|미수|취소수량|정정수량|확인수량|거래번호|일련번호|순번$|번호$|no\.?$|대출|만기|매입일|최초|신용|시장|거래소|매체|채널|처리자|담당|지점|관리점|종목구분|증권구분|자산구분|국가|예상)|가능|대용|(주문|미체결|미확인)(잔량|잔여|잔고)/],
+  ['acct', /계좌/], ['who', /고객|성명|예금주|입금자|의뢰인|받는|보낸|보내는|상대|이름/],
+  ['cur', /통화|화폐|currency|^cur\.?$/], ['price', /단가.*환율|환율.*단가/], ['avgfx', /(매입|평균|매수|취득)환율/], ['fx', /환율|exchangerate|^fx/],
+  ['sday', /(결제|수도)(예정)?(일자|일$|일\()/], ['tday', /(체결|매매|약정|계약|매도|매수|청산)(일자|일시|일$|일\(|날짜)/], ['oday', /주문(일자|일시|일$)/], ['asof', /기준일|조회일|평가일/],
+  ['date', /^(거래|처리|입출고|입출금|발생|영업)?(일자|일시|날짜|일$)|^거래일|^date/], ['time', /시간$|시각$|^time$|시간\(/],
+  ['code', /종목(코드|번호)|단축코드|표준코드|isin|^코드|심볼|티커|symbol|ticker|상품(코드|번호)/], ['name', /종목|상품명|증권명|품목|^name$|^security|^description$/],
+  ['cash', /예수금|거래후잔액|예탁금?잔|현금잔|잔액|외화잔|원화잔|예탁총|잔고(금액|액)/], ['real', /(실현|매매|청산)손익/], ['rate', /(수익|손익)[률율]|등락|비중|이율|대비/], ['pnl', /손익|차익/],
+  ['value', /평가(금액|액|금$|총액|금\()/], ['now', /현재가|^종가|^시세|평가(단가|가$)|기준가|전일가|당일가/],
+  ['fee', /수수료|제비용|^fee|commission|^비용$/], ['amt', /^세전/], ['net', /^세후/], ['tax', /세금|세액|거래세|농특세|소득세|주민세|지방세|원천|제세|^tax|세$|세\(/],
+  ['net', /정산|(결제|수도)(금액|대금|액)|실(수령|지급|입금|거래|결제)|입출금(액|금액)|순(수령|결제|거래|매매)?(금액|대금|액)|^net/],
+  ['bq', /^매수.*(수량|량$)/], ['ba', /^매수.*(금액|대금|액$)/], ['bp', /^매수.*(단가|평균|가격|가$|평단)/], ['sq', /^매도.*(수량|량$)/], ['sa', /^매도.*(금액|대금|액$)/], ['sp', /^매도.*(단가|평균|가격|가$)/],
+  ['inq', /^입고(수량|량$|$)/], ['outq', /^출고(수량|량$|$)/], ['inm', /^입금(금?액|$)/], ['outm', /^(출금|지급)(금?액|$)/],
+  ['price', /(체결|거래|매매|약정|결제)평균(가|단가)|평균(체결|매매|거래)/], ['avg', /매입(단가|평균|가$|가격)|평균(단가|매입|가$|가격)|평단|(장부|취득)(단가|가$)/],
+  ['cost', /(매입|취득|장부)(금액|원가|가액|총액|액$|대금)|투자원금|^원금|총매입/], ['left', /잔고|잔량|보유(수량|량|주수|$)|(잔여|거래후|유가|현재)수량/],
+  ['qty', /수량|좌수|체결량|주수|quantity|^qty|^shares/], ['price', /단가|체결가|거래가|매매가|약정가|가격|price/], ['amt', /금액|대금|총액|약정액|거래액|amount/],
+  ['kind', /구분|적요|종류|유형|내용|거래명|^거래$|^매매$|매도수|매수도|비고|메모|상세|내역|^side|^type|transaction|항목/],
+];
+const roleOf = h => { const s = flat(h); return (s && s.length < 40 && isNaN(s[0]) && (HEADS.find(([, re]) => re.test(s)) || [])[0]) || ''; };
+const moneyOf = h => /\((외|usd|\$|달러|현지)|외화|usd|us\$|달러|현지/i.test(flat(h)) ? 'f' : /\((원|krw|₩)|원화|krw|환산/i.test(flat(h)) ? 'w' : '';
+
+// 거래 종류. s = 그 줄의 '구분·적요' 글자, stock = 종목이 적혀 있는지, coded = 종목코드까지 있는지
+// buy sell | div 배당금 interest 이자 | in out 입고·출고 | corp 분할·무상 등 | offer 공모·유상 | fx 환전 | cashin cashout | fee | other 주식이 아닌 상품 | ? 모름
+function kindOf(s, stock, coded) {
+  s = flat(s).replace(/입출금|입출고|매도\/?매수|매수\/?매도/g, '');
+  if (!s) return '';
+  const trade = /매수|매도|\bbuy\b|\bsell\b/.test(s);
+  if (/취소|착오|오류정정/.test(s)) return trade || /입고|출고|배당|분배/.test(s) ? '?' : 'etc';
+  if (!stock && /환전|외화(매수|매도)|달러(매수|매도)|통화(매수|매도)/.test(s)) return 'fx';
+  if (!(coded && trade) && /(^|[^a-z])(rp|cma|mmf|mmda|els|dls|elb|cd|cp)([^a-z]|$)|환매조건|발행어음|채권|전자단기|단기사채/.test(s)) return 'other';
+  if (/증거금|환불/.test(s)) return 'etc';
+  const buy = /매수|\bbuy\b/.test(s), sell = /매도|\bsell\b/.test(s);
+  if (buy && sell) return '?';
+  if (buy || sell) return buy ? 'buy' : 'sell';
+  if (/주식배당|배당주|무상|분할|병합|감자|합병|교환|전환|단수주|종목변경|변경상장|권리|스핀/.test(s)) return 'corp';
+  if (/배당|분배/.test(s)) return /세금|추징|환급/.test(s) ? 'fee' : 'div';
+  if (/이용료|이자/.test(s)) return 'interest';
+  if (/공모|청약|유상|배정/.test(s)) return 'offer';
+  if (/입고/.test(s) !== /출고/.test(s)) return /입고/.test(s) ? 'in' : 'out';
+  if (/환전/.test(s)) return 'fx';
+  if (/수수료|세금|세$|보관료|이용대금/.test(s)) return 'fee';
+  if (/입금/.test(s) !== /출금/.test(s)) return /입금/.test(s) ? 'cashin' : 'cashout';
+  if (/이체|송금|뱅킹/.test(s)) return 'cash';
+  return '?';
+}
+
+// 종목 칸 → { code, name, market }. market: KR US GOLD, 'X' = 다른 나라. isin = 코드로 바꾸지 못한 국제번호
+const GOLD_NAME = /^(krx)?금(현물|99|[\s_\-(]|1kg|100g|$)|미니금|^gold$/i;
+// usd = 달러로 거래한 줄 (이름 칸의 영문을 종목코드로 볼지. 'KODEX 반도체', '…(TR)' 같은 국내 이름과 헷갈리지 않게)
+function stockOf(codes, name, usd) {
+  name = String(name ?? '').replace(/\n/g, ' ').trim();
+  const out = { code: '', name, market: '', isin: '' };
+  const take = v => {
+    let s = String(v ?? '').trim().toUpperCase();
+    if (typeof v === 'number') s = v % 1 === 0 && v > 0 && v < 1e6 ? String(v).padStart(6, '0') : '';
+    if (!s || out.code) return;
+    let m;
+    if (/^M?0402\d{4}$/.test(s)) Object.assign(out, { code: 'GOLD', market: 'GOLD' });
+    else if ((m = s.match(/^[AJQ]?(\d[0-9A-Z]{5})$/)) && /\d{4}/.test(s)) Object.assign(out, { code: m[1], market: 'KR' });
+    else if ((m = s.match(/^KR[0-9A-Z](\d[0-9A-Z]{5})[0-9A-Z]{3}$/))) m[1].endsWith('0') ? Object.assign(out, { code: m[1], market: 'KR' }) : Object.assign(out, { isin: s, market: 'KR' });   // 우선주는 국제번호와 코드의 끝자리가 달라 이름으로 찾는다
+    else if (/^[A-Z]{2}[0-9A-Z]{9}\d$/.test(s) && /\d{3}/.test(s)) Object.assign(out, { isin: s, market: out.market || 'US' });
+    else if ((m = s.replace(/^(US|NAS(DAQ)?|NYSE?|AMEX?|AMS|NYQ|NSQ|ASQ)[:\s_]+/, '').replace(/[.:\s](US|O|N|OQ|K|P|NAS|NYS|AMS|AMEX|NASDAQ|NYSE)$/, '').match(/^[A-Z]{1,5}([./-][A-Z]{1,2})?$/))) Object.assign(out, { code: m[0].replace(/[/-]/, '.'), market: 'US' });
+  };
+  codes.forEach(take);
+  // '삼성전자(005930)', '[005930] 삼성전자', 'AAPL 애플'처럼 이름 칸에 코드가 함께 적힌 것
+  const word = usd ? '[A-Z]{1,5}(?:[./][A-Z])?' : 'A?\\d[0-9A-Z]{5}', tail = name.match(new RegExp(`^(.+?)\\s*[(\\[]\\s*(${word})\\s*[)\\]]$`)), front = name.match(new RegExp(`^[(\\[]?\\s*(${word})\\s*[)\\]]?\\s+(.*[가-힣].*)$`));
+  const [title, code] = tail ? [tail[1], tail[2]] : front ? [front[2], front[1]] : [];
+  if (title && !/^(ETF|ETN|ADR|INC|CO|PLC|LTD|REIT|CLASS|[A-C])$/.test(code)) { take(code); if (out.code === code.replace(/^A(?=\d)/, '')) out.name = title.trim(); }
+  if (GOLD_NAME.test(name)) Object.assign(out, { code: 'GOLD', market: 'GOLD' });
+  return out;
+}
+const CUR = v => { const s = flat(v).toUpperCase(); return !s ? '' : /^(KRW|원|원화|₩|한국원?|대한민국원)$/.test(s) ? 'KRW' : /^(USD|US\$|\$|달러|미국달러?|미달러)$/.test(s) ? 'USD' : /^[A-Z]{3}$/.test(s) ? s : /엔/.test(s) ? 'JPY' : /홍콩/.test(s) ? 'HKD' : /위안/.test(s) ? 'CNY' : /유로/.test(s) ? 'EUR' : ''; };
+
+// ── 표 하나를 어떻게 읽을지 후보를 만든다 ── 제목이 한 줄, 두 줄을 합친 것, 한 거래가 두세 줄인 것
+const isBlank = r => r.every(v => v === '');
+// 사람 이름처럼 보이는 말. 제목 줄 근처에 적힌 고객 이름이 표의 제목으로 섞여 들어오지 않게 하고, AI에 보낼 때 가린다
+const SURNAME = '김이박최정강조윤장임한오서신권황안송류유전홍고문양손배백허남심노하곽성차주우구민나진지엄채원천방공현함변염여추도소석선설마길연위표명기반라왕금옥육인맹제모탁국어은편용예경봉사부';
+const LABEL = /고객|성명|성함|예금주|명의|이름|계좌|조회|기준일|출력|발급|주소|전화|연락처|생년월일|지점|영업점/;
+const nameLike = w => { const s = String(w).trim().replace(/님$/, ''); return /^[가-힣]{2,4}$/.test(s) && SURNAME.includes(s[0]) && !roleOf(s) && !LABEL.test(s) && !/[금액량가번분형태구]$|수수료|종목|거래|주문|체결/.test(s); };
+// '고객명 | 홍길동', '계좌번호: 1234-56'처럼 이름표와 값이 나란한 줄은 표의 제목 줄이 아니다
+const isInfo = r => { const l = r.filter(v => v !== '').map(v => String(v).trim()); return l.some((v, i) => /^[가-힣]{2,4}님$/.test(v) || (LABEL.test(flat(v)) && (/[::]\s*\S|\d{4}/.test(v) || (i + 1 < l.length && (/\d{4}/.test(l[i + 1]) || nameLike(l[i + 1])))))); };
+const wordy = r => [...new Set(r.filter(v => typeof v === 'string' && v && num(v) === null && !dayOf(v) && v.length < 40))];   // 여러 칸을 합친 것은 한 번만 센다
+// 합계 줄: 첫 칸이 '합계…'이거나, 어느 칸에 '소계', '매수계'처럼만 적혀 있는 줄 (종목 이름 '이월드', 'TotalEnergies'는 아니다)
+const SUM_WORD = /^[[<(*\s]*((매수|매도|매매|종목|일자?|월|년|거래|총|중|소|누|현금|신용)?(합계|소계|총계|누계|계)|(전일|전월|전기)이월|이월|(sub|grand)?\s*total)[\]>)*:\s]*$/i;
+const isTotal = r => /^[[<(*]*(합계|소계|총계|총합계|누계|(전일|전월|전기)?이월(잔|금|$|\W)|(sub|grand)?totals?($|[^a-z]))/.test(flat(r.find(v => v !== ''))) || r.some(v => typeof v === 'string' && v.length < 20 && SUM_WORD.test(flat(v)));
+function layouts(rows, title = '') {
+  const heads = [];
+  rows.slice(0, 120).forEach((r, i) => {
+    const roles = new Set(r.map(v => typeof v === 'string' ? roleOf(v) : '').filter(x => x && x !== 'x')), n = wordy(r).length, digits = r.filter(v => v !== '' && num(v) !== null).length;
+    if (n > 2 && digits <= n / 3 && !isInfo(r)) heads.push({ i, n: roles.size + Math.min(n, 20) / 100 });
+  });
+  heads.sort((a, b) => b.n - a.n || a.i - b.i);
+  const out = [], seen = new Set();
+  const add = (from, lines, join) => {
+    const id = from + ',' + lines + ',' + join, end = from + (join ? 2 : lines);
+    if (from < 0 || end > rows.length || seen.has(id) || (join && new Set(rows[from].filter(v => v !== '')).size < 2)) return;
+    seen.add(id);
+    const top = rows.slice(from, end), names = !lines ? rows[from].map(() => '') : join ? top[0].map((v, c) => [...new Set([v, top[1][c]].filter(x => typeof x === 'string' && x))].join(' ')) : top.flat().map(v => typeof v === 'string' ? v : '');
+    const same = new Set(top.map(r => flat(r.join('|')))), recs = [], body = [];
+    for (let i = end; i < rows.length; i++) if (!isBlank(rows[i]) && !same.has(flat(rows[i].join('|')))) body.push(i);
+    if (join || lines < 2) for (const i of body) recs.push({ at: i, cells: rows[i] });
+    else {
+      // 한 거래가 여러 줄: 첫 줄에 날짜가 있는 줄부터 묶는다 (날짜 칸이 없는 표는 그냥 차례로)
+      const dated = top[0].map((v, c) => c).filter(c => ['tday', 'date', 'oday', 'sday'].includes(roleOf(top[0][c])));
+      for (let k = 0; k + lines <= body.length;) {
+        if (dated.length && !dated.some(c => dayOf(rows[body[k]][c]))) { recs.push({ at: body[k], cells: rows[body[k]].concat(Array(rows[0].length * (lines - 1)).fill('')), lone: true }); k++; continue; }
+        recs.push({ at: body[k], cells: body.slice(k, k + lines).flatMap(i => rows[i]) });
+        k += lines;
+      }
+    }
+    const before = rows.slice(0, from);
+    out.push({ from, end, lines: join ? 1 : lines, join, names, recs, before, us: /해외|미국|외화|달러|usd|\bus\b/i.test([...names, ...before.flat(), title].join(' ')) });
+  };
+  for (const { i } of heads.slice(0, 5)) {
+    add(i, 1);
+    const next = rows[i + 1], after = rows[i + 2], texty = r => r && wordy(r).length > 1 && !isInfo(r) && r.filter(v => v !== '' && (num(v) !== null || dayOf(v))).length <= 1;
+    if (texty(next)) { add(i, 1, true); add(i, 2); if (texty(after)) add(i, 3); }
+    if (i && texty(rows[i - 1])) { add(i - 1, 1, true); add(i - 1, 2); }
+  }
+  if (!out.length) add(rows.findIndex(r => r.some(v => dayOf(v)) && r.filter(v => v !== '' && num(v) !== null).length > 1), 0);   // 제목 줄이 없는 표
+  return out;
+}
+
+const colsOf = (roles, ...want) => roles.map((r, c) => want.includes(r) ? c : -1).filter(c => c >= 0);
+const share = (recs, c, test) => { let n = 0, hit = 0; for (const { cells } of recs) if (cells[c] !== '' && cells[c] !== undefined) { n++; if (test(cells[c])) hit++; } return n ? hit / n : 0; };
+// 칸의 뜻은 합계 줄과, 한두 칸만 적힌 안내 줄을 빼고 본다 (거래가 한두 건뿐인 파일에서는 그런 줄이 절반을 차지한다)
+const bodyOf = recs => { const list = recs.filter(r => !isTotal(r.cells)), full = list.filter(r => r.cells.filter(v => v !== '' && v !== undefined).length > 2); return full.length ? full : list; };
+const near = (a, b, tol) => Math.abs(a - b) <= tol;
+// 수량×단가가 금액과 맞는지. 단가는 반올림한 평균일 수 있어 단가 끝자리만큼 봐준다
+const multiplies = (q, p, a, unit) => q > 0 && p > 0 && a > 0 && near(q * p, a, q * unit * 1.01 + Math.max(unit < 1 ? 0.011 : 1.01, a * 1e-7));
+
+// 통화 칸이 없어도 달러 환율이 적힌 줄은 달러로 거래한 것이다
+const isDollar = (cells, rates) => rates.some(c => { const v = num(cells[c]); return v > 700 && v < 2500; });
+
+// ── 거래내역 ──
+// words = 이 양식에서 AI나 사용자가 알려 준 거래 종류 { 적힌 글자: 종류 }
+function readTrades(lay, roles, words = {}) {
+  const { recs, names } = lay, body = bodyOf(recs), some = list => list.length ? list : null, texts = c => share(body, c, v => typeof v === 'string' && num(v) === null && !dayOf(v)) > 0.6;
+  let kinds = colsOf(roles, 'kind');
+  const isKind = v => /매수|매도/.test(v);
+  if (!kinds.some(c => share(body, c, isKind) > 0)) kinds = [...kinds, ...names.map((_, c) => c).filter(c => !['name', 'who', 'acct'].includes(roles[c]) && share(body, c, isKind) > 0.3)];
+  const pair = colsOf(roles, 'bq').length && colsOf(roles, 'sq').length;
+  // 날짜: 체결일 > 거래일 > 주문일 > 결제일. 제목으로 못 찾으면 날짜가 적힌 칸
+  const dated = c => share(body, c, v => !!dayOf(v)) > 0.5;
+  const dates = ['tday', 'date', 'oday', 'sday'].flatMap(r => colsOf(roles, r).filter(dated).map(c => [c, r]));
+  let [date, basis] = dates[0] || [null, ''];
+  if (date === null) {
+    const c = names.map((_, i) => i).filter(i => !roles[i] && share(body, i, v => typeof v === 'string' && !!dayOf(v)) > 0.8);
+    if (c.length) { date = c.sort((a, b) => dayOf((recs.find(r => dayOf(r.cells[a])) || recs[0]).cells[a]) < dayOf((recs.find(r => dayOf(r.cells[b])) || recs[0]).cells[b]) ? -1 : 1)[0]; basis = 'date'; }
+  }
+  const settle = basis === 'sday' ? null : colsOf(roles, 'sday').find(dated);
+  if (date === null || !(kinds.length || pair)) return null;
+  const codes = some(colsOf(roles, 'code')) || names.map((_, c) => c).filter(c => !roles[c] && share(body, c, v => typeof v === 'string' && /^A?\d{6}$/.test(v)) > 0.8);
+  const titles = colsOf(roles, 'name').filter(c => texts(c) || !codes.length), curs = colsOf(roles, 'cur'), times = [...colsOf(roles, 'time'), date];
+  // 취소하거나 체결되지 않은 주문
+  const status = colsOf(roles, 'status'), isOff = (c, v) => { const w = flat(v); return (/취소/.test(flat(names[c])) && /^(y|yes|예|o|1|true)$/.test(w)) || (/미체결|취소|거부|접수|확인/.test(w) && !/(^|[^미])체결/.test(w)); };
+
+  // 줄마다 날짜·종류·종목
+  const list = [], junk = [], rates = colsOf(roles, 'fx', 'avgfx');
+  let lastDay = '';
+  for (const { at, cells, lone } of recs) {
+    if (isTotal(cells)) continue;
+    const marks = [...new Set(kinds.map(c => String(cells[c] ?? '').trim()).filter(Boolean))], word = marks.filter(v => num(v) === null).join(' ') || marks.join(' ');
+    const cur = curs.map(c => CUR(cells[c])).find(Boolean) || (!curs.length && isDollar(cells, rates) ? 'USD' : '');
+    const title = titles.map(c => cells[c]).find(v => v !== '' && v !== undefined), stock = stockOf(codes.map(c => cells[c]), title, cur ? cur === 'USD' : lay.us);
+    if (cur && !['KRW', 'USD'].includes(cur)) stock.market = 'X';
+    let day = dayOf(cells[date]), by = basis;
+    if (!day) for (const [c, r] of dates.slice(1)) if (!day && dayOf(cells[c])) { day = dayOf(cells[c]); by = r; }
+    const has = !!(stock.code || stock.isin || (stock.name && !kindOf(stock.name)) );
+    const kind = pair ? 'pair' : [word, ...marks].map(v => words[flat(v)]).find(Boolean) || kindOf(word, has, !!stock.code);
+    if (!day && !lone && ['buy', 'sell', 'pair'].includes(kind) && cells[date] === '') day = lastDay;   // 같은 날짜는 첫 줄에만 적는 표
+    if (day) lastDay = day;
+    if (!day) { if (!isBlank(cells)) junk.push({ at, cells }); continue; }
+    list.push({ at, cells, day, by, settle: settle === undefined || settle === null ? '' : dayOf(cells[settle]), time: times.map(c => timeOf(c === date && !/:|\d{14}/.test(String(cells[c])) ? '' : cells[c])).find(Boolean) || '',
+      kind, word, stock, has, cur: cur || (stock.market === 'US' ? 'USD' : stock.market === 'KR' || stock.market === 'GOLD' ? 'KRW' : ''), off: status.some(c => isOff(c, cells[c])), blank: cells[date] === '' });
+  }
+  if (!list.length) return null;
+  const at = (x, c) => c === undefined || c === null || c < 0 ? null : num(x.cells[c]);
+  const cols = { date, kinds, codes, titles, by: {} };
+
+  // 수량·단가·금액: 통화마다 검산이 가장 많이 맞는 칸을 고른다
+  for (const cur of new Set(list.map(x => x.cur))) {
+    const mine = list.filter(x => x.cur === cur && (x.kind === 'buy' || x.kind === 'sell') && !x.off), foreign = cur && cur !== 'KRW';
+    const open = names.map((_, c) => c).filter(c => !roles[c] && share(body, c, v => num(v) !== null) > 0.8);
+    const right = c => { const m = moneyOf(names[c]); return m === (foreign ? 'f' : 'w') ? 2 : m ? 0 : 1; };   // 달러 거래는 외화 칸, 원화 거래는 원화 칸 먼저
+    const pick = (...want) => colsOf(roles, ...want).sort((a, b) => right(b) - right(a));
+    // 주문한 수량·값과 체결된 수량·값이 함께 있으면 체결된 쪽
+    const filledOf = list => { const l = list.filter(c => /체결|약정/.test(flat(names[c])) && mine.some(x => at(x, c))); return l.length ? l : list; };
+    const Q = filledOf(pick('qty')), P = filledOf(pick('price').length ? pick('price') : pick('avg')), A = pick('amt'), nets = pick('net');
+    const qs = Q.length ? Q : open, ps = P.length ? P : Q.length ? open : [], unitOfCol = c => 10 ** -Math.min(4, mine.reduce((n, x) => Math.max(n, decimals(x.cells[c])), 0));
+    const cost = [...pick('fee'), ...pick('tax')].filter(c => mine.some(x => at(x, c))).slice(0, 7), sum = (x, set) => set.reduce((n, c) => n + Math.abs(at(x, c) || 0), 0);
+    const sets = Array.from({ length: 1 << cost.length }, (_, m) => cost.filter((_, i) => m >> i & 1)).sort((a, b) => b.length - a.length);
+    // 금액 칸이 없고 정산금액만 있으면, 수수료·세금을 되돌려 금액을 구한다
+    const grossOf = c => x => Math.abs(at(x, c) || 0), fromNet = (n, set) => x => { const v = Math.abs(at(x, n) || 0); return !v ? 0 : x.kind === 'sell' ? v + sum(x, set) : v - sum(x, set); };
+    const as = A.length ? A.map(c => ({ c, of: grossOf(c) })) : nets.length ? nets.flatMap(n => sets.map(set => ({ c: n, set, of: fromNet(n, set) }))) : open.map(c => ({ c, of: grossOf(c) }));
+    let best = { hit: -1 };
+    for (const q of qs) for (const p of ps) if (p !== q) {
+      const unit = unitOfCol(p), filled = mine.filter(x => Math.abs(at(x, q)) > 0 && at(x, p) > 0).length;
+      for (const a of [...as, null]) if (!a || (a.c !== q && a.c !== p)) {
+        const hit = a ? mine.filter(x => multiplies(Math.abs(at(x, q)), at(x, p), a.of(x), unit)).length : 0;
+        const score = hit * 2 + filled + (right(p) + right(a ? a.c : p)) / 100;
+        if (best.hit < 0 || score > best.score) best = { hit, score, q, p, a, unit };
+      }
+    }
+    if (best.hit < 0 && qs.length === 1 && as.length) best = { hit: 0, q: qs[0], p: null, a: as[0], unit: 1 };   // 단가가 없는 표: 금액÷수량
+    // 찾은 칸의 제목이 낯설면, 검산이 거의 다 맞을 때만 믿는다
+    if ([best.q, best.p].some(c => c !== null && c !== undefined && !roles[c]) && !(mine.length > 4 && best.hit >= mine.length * 0.95)) best = { hit: 0 };
+    const by = cols.by[cur] = { q: best.q, p: best.p, a: best.a || null, unit: best.unit, checked: best.hit, right };
+
+    // 수수료·세금: 정산금액과 맞아떨어지는 칸들의 합
+    const tol = foreign ? 0.021 : 2.1;
+    let fit = { hit: -1, set: [] };
+    if (by.a && by.a.set) fit = { hit: best.hit, set: by.a.set, n: by.a.c };
+    else for (const n of nets) for (const set of sets) {
+      const hit = mine.filter(x => { const a = by.a ? by.a.of(x) : 0, v = Math.abs(at(x, n) || 0); return a && v && near(x.kind === 'buy' ? a + sum(x, set) : a - sum(x, set), v, tol); }).length;
+      if (hit > fit.hit) fit = { hit, set, n };
+    }
+    if (fit.hit > mine.length * 0.6) Object.assign(by, { cost: fit.set, net: fit.n, netOk: fit.hit });
+    else {
+      // 정산금액으로 확인할 수 없으면 '계·합'이 붙은 칸을, 없으면 같은 통화의 칸을 모두 더한다
+      const part = role => { const c = cost.filter(x => roles[x] === role && (right(x) || !cost.some(y => roles[y] === role && right(y)))), t = c.find(x => /계$|합/.test(flat(names[x]))); return t !== undefined ? [t] : c.filter(x => right(x) === right(c[0])); };
+      Object.assign(by, { cost: [...part('fee'), ...part('tax')], net: nets[0], netOk: 0 });
+    }
+    by.fees = by.cost.filter(c => roles[c] === 'fee');
+    by.taxes = by.cost.filter(c => roles[c] === 'tax');
+    by.sum = sum;
+  }
+
+  // 줄마다 숫자
+  const fxs = colsOf(roles, 'fx'), lefts = colsOf(roles, 'left'), cashs = colsOf(roles, 'cash'), one = (...r) => colsOf(roles, ...r)[0];
+  const out = [];
+  for (const x of list) {
+    const by = cols.by[x.cur], abs = c => { const v = at(x, c); return v === null ? 0 : Math.abs(v); };
+    const base = { at: x.at, blank: x.blank, day: x.day, by: x.by, settle: x.settle, time: x.time, word: x.word, code: x.stock.code, isin: x.stock.isin, name: x.stock.name, market: x.stock.market, cur: x.cur, cells: x.cells,
+      fx: fxs.map(c => at(x, c)).find(v => v > 100 && v < 5000) || 0, left: lefts.map(c => at(x, c)), cash: cashs.map(c => at(x, c)) };
+    if (pair) {
+      for (const [kind, q, p, a] of [['buy', 'bq', 'bp', 'ba'], ['sell', 'sq', 'sp', 'sa']]) {
+        const qty = abs(one(q)), amt = abs(one(a)), price = abs(one(p)) || (qty ? amt / qty : 0);
+        if (qty) out.push({ ...base, kind, qty, price, amt: amt || qty * price, fee: 0, tax: 0, ok: !!(amt && multiplies(qty, price, amt, 1)), left: [] });
+      }
+      continue;
+    }
+    const inq = abs(one('inq')), outq = abs(one('outq')), signed = at(x, by.q) || 0;
+    let kind = x.off ? 'etc' : x.kind, qty = Math.abs(signed) || inq || outq;
+    if ((kind === '?' || !kind) && x.has && (inq || outq)) kind = inq ? 'in' : 'out';
+    if (kind === 'corp') base.dir = outq || /출고/.test(flat(x.word)) || signed < 0 ? -1 : 1;
+    if ((kind === 'buy' || kind === 'sell') && !qty) kind = 'etc';                                // 주문만 하고 체결되지 않은 줄, 매매대금만 적힌 줄
+    const trade = kind === 'buy' || kind === 'sell';
+    let price = abs(by.p), amt = by.a ? by.a.set && !trade ? 0 : by.a.of(x) : 0, ok = false;
+    if (qty && price && amt) { ok = multiplies(qty, price, amt, by.unit); if (ok) price = amt / qty; }   // 반올림한 단가보다 금액÷수량이 정확하다
+    else if (qty && !price && amt) price = amt / qty;
+    const fee = by.sum(x, by.fees), tax = by.sum(x, by.taxes), inm = abs(one('inm')), outm = abs(one('outm'));
+    const net = abs(by.net) || inm || outm || (trade ? 0 : amt);
+    if (kind === 'cash') kind = inm ? 'cashin' : outm ? 'cashout' : 'etc';
+    out.push({ ...base, kind, qty, price, amt: amt || qty * price, fee, tax, net, ok, raw: amt > 0 && !!by.a });
+  }
+
+  dropSums(out);
+
+  // 오래된 거래가 앞에 오도록. 시각이 있으면 시각까지
+  const up = out.reduce((n, x, i) => n + (i ? (x.day > out[i - 1].day) - (x.day < out[i - 1].day) : 0), 0), isTrade = x => x.kind === 'buy' || x.kind === 'sell';
+  const timed = out.filter(isTrade).every(x => x.time);
+  out.forEach((x, i) => { x.i = i; });
+  const order = way => [...out].sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : timed && a.time && b.time && a.time !== b.time ? (a.time < b.time ? -1 : 1) : (a.i - b.i) * way);
+  const ways = (up < 0 ? [-1, 1] : [1, -1]).map(way => { const list = order(way); return { list, left: pickLeft(list, lefts, names) }; }), right = l => l ? l.ok - l.bad : 0;
+  const { list: sorted, left } = right(ways[1].left) > right(ways[0].left) ? ways[1] : ways[0];
+  sorted.forEach((x, i) => { const v = left ? x.left[left.n] ?? null : null; x.i = i; x.left = left && left.lone ? null : v; if (left && left.lone && v !== null) x.hint = v; });
+  const trades = sorted.filter(isTrade), full = x => x.qty > 0 && x.price > 0 && (x.code || x.isin || x.name);
+  const res = { type: 'trades', out: sorted, trades, junk, basis, cols, roles, timed, leftOk: left ? left.ok : 0, leftBad: left ? left.bad : 0, good: trades.filter(full).length, checked: trades.filter(x => x.ok).length, raw: trades.filter(x => x.raw).length };
+  res.score = res.good * 2 + res.checked + (res.leftOk || 0) + out.filter(x => !['?', '', 'etc'].includes(x.kind)).length * 0.5;
+  return res;
+}
+// 날짜 없이 그 위 거래들의 합만 적은 줄(종목별 소계)을 뺀다. 날짜가 빈 줄이 모두 그런 줄일 때만 (같은 날짜를 첫 줄에만 적는 표에는 합과 다른 줄이 있다)
+function dropSums(out) {
+  const sums = new Map(), hits = [], ids = new Set(), trade = x => (x.kind === 'buy' || x.kind === 'sell') && x.qty > 0;
+  let other = false;
+  for (const x of out) {
+    if (!trade(x)) continue;
+    const id = (x.code || x.isin || normName(x.name)) + '|' + x.kind, s = sums.get(id) || { qty: 0, amt: 0, n: 0 };
+    ids.add(id);
+    if (x.blank && s.n && near(s.qty, x.qty, 1e-6) && near(s.amt, x.amt, Math.max(1.01, s.amt * 1e-3))) { hits.push([x, s.n, id]); sums.delete(id); continue; }
+    if (x.blank) other = true;
+    sums.set(id, { qty: s.qty + x.qty, amt: s.amt + x.amt, n: s.n + 1 });
+  }
+  if (other || !(hits.some(h => h[1] > 1) || (hits.length > 1 && new Set(hits.map(h => h[2])).size === ids.size))) return;
+  const gone = new Set(hits.map(h => h[0]));
+  for (let i = out.length - 1; i >= 0; i--) if (gone.has(out[i])) out.splice(i, 1);
+}
+// '잔고수량' 칸: 종목마다 바로 앞 줄의 잔고에 이번 거래를 더하고 빼면 맞는지. 맞으면 빠진 줄이 없다는 뜻이다
+const signOf = x => x.kind === 'sell' || x.kind === 'out' ? -1 : ['buy', 'in', 'offer'].includes(x.kind) ? 1 : x.kind === 'corp' ? x.dir || 1 : 0;
+function pickLeft(list, lefts, names) {
+  let best = null, lone = null;
+  lefts.forEach((c, n) => {
+    const last = new Map(), title = flat(names[c]);
+    let ok = 0, bad = 0, odd = !/수량|주수|좌수/.test(title) || /잔여|주문|체결/.test(title);
+    for (const x of list) {
+      const s = signOf(x), v = x.left[n], key = x.code || x.isin || normName(x.name);
+      if (!s || !x.qty || v === null || v === undefined || !key) continue;
+      if (v < 0 || (s > 0 && v < x.qty)) odd = true;   // 사고 나서 남은 수량이 산 수량보다 적을 수는 없다
+      if (last.has(key)) near(last.get(key) + s * x.qty, v, 1e-6) ? ok++ : bad++;
+      last.set(key, v);
+    }
+    if (ok + bad && (!best || ok - bad > best.ok - best.bad)) best = { n, ok, bad };
+    else if (!lone && last.size && !odd) lone = { n, ok: 0, bad: 0, lone: true };   // 종목마다 한 번씩만 거래해 확인할 수 없다
+  });
+  return best && best.bad <= best.ok * 0.1 ? best : best ? null : lone;   // 거의 안 맞으면 다른 뜻의 칸이다 (예: 예수금)
+}
+
+// ── 잔고 ──
+function readBalance(lay, roles) {
+  const { recs, names } = lay, body = bodyOf(recs), codes = colsOf(roles, 'code'), titles = colsOf(roles, 'name');
+  const Q = [...colsOf(roles, 'left'), ...colsOf(roles, 'qty'), ...(colsOf(roles, 'sq').length ? [] : colsOf(roles, 'bq'))], num2 = (x, c) => c === undefined || c === null ? 0 : num(x.cells[c]) || 0;
+  const V = [['avg', 'cost'], ['now', 'value'], ['bp', 'ba'], ['price', 'amt'], ['avg', 'ba'], ['bp', 'cost']];
+  if (!(codes.length || titles.length) || !Q.length) return null;
+  // 날짜나 판 값이 줄마다 적힌 표는 잔고가 아니라 거래나 실현손익 목록이다
+  const filled = (c, test) => share(body, c, test) > 0.5;
+  if (colsOf(roles, 'tday', 'date', 'oday', 'sday').some(c => !/^(매수|매입|취득|신규)/.test(flat(names[c])) && filled(c, v => !!dayOf(v))) || colsOf(roles, 'sp', 'sa').some(c => filled(c, v => num(v) > 0))) return null;
+  if (colsOf(roles, 'real').length && !colsOf(roles, 'left', 'now', 'value').length) return null;
+  const rows = recs.filter(r => !isTotal(r.cells)).map(r => {
+    const cur = colsOf(roles, 'cur').map(c => CUR(r.cells[c])).find(Boolean) || (!colsOf(roles, 'cur').length && isDollar(r.cells, colsOf(roles, 'fx', 'avgfx')) ? 'USD' : ''), stock = stockOf(codes.map(c => r.cells[c]), titles.map(c => r.cells[c]).find(v => v !== ''), cur ? cur === 'USD' : lay.us);
+    if (cur && !['KRW', 'USD'].includes(cur)) stock.market = 'X';
+    return { ...r, stock, cur: cur || (stock.market === 'US' ? 'USD' : 'KRW') };
+  }).filter(r => r.stock.code || r.stock.isin || r.stock.name);
+  let best = null;
+  for (const q of Q) for (const [p, a] of V) for (const pc of colsOf(roles, p)) for (const ac of colsOf(roles, a)) {
+    const unit = 10 ** -Math.min(4, rows.reduce((n, x) => Math.max(n, decimals(x.cells[pc])), 0));
+    const hit = rows.filter(x => multiplies(num2(x, q), num2(x, pc), Math.abs(num2(x, ac)), unit)).length;
+    if (!best || hit > best.hit) best = { q, hit };
+  }
+  const q = best && best.hit ? best.q : Q[0], avgs = colsOf(roles, 'avg', 'bp'), costs = colsOf(roles, 'cost', 'ba'), nows = colsOf(roles, 'now'), values = colsOf(roles, 'value'), fxs = colsOf(roles, 'avgfx');
+  const money = (x, list) => { const f = x.cur === 'USD', c = list.filter(i => rank(i, f) > 0).sort((a, b) => rank(b, f) - rank(a, f)); return c.map(i => num2(x, i)).find(v => v) || 0; };   // 달러 종목에 원화 값만 있으면 모르는 것으로 둔다
+  const rank = (c, f) => { const m = moneyOf(names[c]); return m === (f ? 'f' : 'w') ? 2 : m ? 0 : 1; };
+  const out = rows.map(x => {
+    const qty = num2(x, q), cost = money(x, costs), avg = money(x, avgs) || (qty ? cost / qty : 0);
+    return { at: x.at, code: x.stock.code, isin: x.stock.isin, name: x.stock.name, market: x.stock.market, cur: x.cur, qty, avg: cost && qty && multiplies(qty, avg, cost, 1) ? cost / qty : avg, cost, now: money(x, nows), value: money(x, values), fx: fxs.map(c => num2(x, c)).find(v => v > 100) || 0, cells: x.cells };
+  }).filter(x => x.qty > 0);
+  if (!out.length || !(avgs.length || costs.length || nows.length || values.length)) return null;
+  // 이름 칸에 종목코드만 적힌 줄: 한 종목을 두 줄에 나눠 적은 표를 한 줄씩 읽은 것이다
+  const split = out.filter(x => !x.code && !x.isin && /^[A-Z]?\d{5}[0-9A-Z]$/.test(String(x.name).trim())).length;
+  return { type: 'balance', out, roles, checked: best ? best.hit : 0, good: out.length, score: out.length + (best ? best.hit : 0) - split * 3 };
+}
+
+// 표를 읽는 여러 방법을 모두 해 보고 가장 많이 맞는 것을 고른다.
+// forms = AI나 사용자가 알려 준 양식 { 제목 줄: { cols: { 칸: 뜻 }, words: { 거래 종류 글자: 종류 }, hand: 사용자가 직접 고른 것, type } } (제목 줄이 같으면 다시 묻지 않는다)
+const signature = names => names.map(flat).join('|') || '#' + names.length;
+function understand(table, forms = {}) {
+  let best = null;
+  const tried = layouts(table.rows, table.name + ' ' + (table.file || '')), formOf = lay => forms[signature(lay.names)], hand = tried.find(lay => (formOf(lay) || {}).hand);
+  for (const lay of hand ? [hand] : tried) {
+    const known = formOf(lay), mine = lay.names.map(roleOf);
+    for (const roles of [...(hand ? [] : [mine]), ...(known && known.cols ? [mine.map((r, c) => known.cols[c] || (hand ? '' : r))] : [])]) {
+      for (const read of [readTrades, readBalance]) {
+        if (known && known.type && (read === readTrades) !== (known.type === 'trades')) continue;
+        const got = read(lay, roles, known && known.words);
+        if (got && (!best || got.score > best.score * 1.02 + 0.5)) best = { ...got, lay, form: known && roles !== mine ? known : null };
+      }
+    }
+  }
+  return best || { type: '', out: [], lay: hand || mainLay(tried), score: 0 };
+}
+// 알아보지 못한 표에서 진짜 제목 줄로 보이는 것: 그 아래로 숫자가 든 줄이 가장 많이 이어지는 것
+function mainLay(tried) {
+  const like = lay => { const wide = lay.names.filter(Boolean).length || lay.names.length; return total(lay.recs.slice(0, 200), r => { const n = r.cells.filter(v => v !== '').length, d = r.cells.filter(v => v !== '' && num(v) !== null).length; return d > 1 && n >= wide * 0.5 ? 1 : -0.3; }) + wide / 100 - lay.lines / 10; };
+  return tried.map(lay => [like(lay), lay]).sort((a, b) => b[0] - a[0]).map(x => x[1])[0] || null;
+}
+// 제목은 거래내역이나 잔고인데 적힌 줄이 하나도 없는 표 (거래가 없던 기간을 조회한 파일)
+const isEmptyTable = lay => !!lay && new Set(lay.names.map(roleOf).filter(r => r && r !== 'x')).size > 2 && !lay.recs.some(r => !isTotal(r.cells) && r.cells.some(v => v !== '' && (num(v) !== null || dayOf(v))));
+// 제목만으로 뜻을 모르는 칸을 값으로 짐작한다. 직접 고르는 화면에 처음 골라 둘 때만 쓴다
+function hintRoles(lay, roles) {
+  const { names } = lay, recs = bodyOf(lay.recs).slice(0, 200), out = [...roles], has = (...want) => want.some(r => out.includes(r));
+  const free = () => names.map((_, c) => c).filter(c => !out[c] && recs.some(r => r.cells[c] !== '' && r.cells[c] !== undefined)), kindsOf = c => new Set(recs.map(r => String(r.cells[c] ?? '')).filter(Boolean)).size;
+  for (const c of free()) if (share(recs, c, v => (typeof v === 'string' || v > 19900000) && !!dayOf(v)) > 0.8) out[c] = !has('tday', 'date', 'oday') ? 'date' : has('sday') ? '' : 'sday';
+  const code = has('code') ? undefined : free().find(c => share(recs, c, v => typeof v === 'string' && !!stockOf([v], '').code) > 0.8);
+  if (code !== undefined) out[code] = 'code';
+  if (!has('qty', 'price', 'amt')) {
+    const nums = free().filter(c => share(recs, c, v => num(v) !== null) > 0.8), val = (r, c) => Math.abs(num(r.cells[c]) || 0), mid = c => recs.map(r => val(r, c)).sort((a, b) => a - b)[recs.length >> 1] || 0;
+    let best = null;
+    for (const a of nums) nums.forEach((q, i) => nums.slice(i + 1).forEach(p => {
+      if (q === a || p === a) return;
+      const unit = 10 ** -Math.min(4, recs.reduce((n, r) => Math.max(n, decimals(r.cells[q]), decimals(r.cells[p])), 0)), hit = recs.filter(r => val(r, q) !== 1 && val(r, p) !== 1 && multiplies(val(r, q), val(r, p), val(r, a), Math.min(unit, 0.1))).length;
+      if (hit > recs.length * 0.6 && hit > (best ? best.hit : 0)) best = { hit, a, q, p };
+    }));
+    if (best) { const { a, q, p } = best, up = mid(q) > mid(p); out[a] = 'amt'; out[up ? p : q] = 'qty'; out[up ? q : p] = 'price'; }
+  }
+  const few = has('kind', 'bq', 'sq') ? [] : free().filter(c => kindsOf(c) > 1 && kindsOf(c) <= 8 && recs.length > kindsOf(c)).sort((a, b) => kindsOf(a) - kindsOf(b));
+  if (few.length) out[few[0]] = 'kind';
+  return out;
+}
+// 읽은 결과를 그대로 믿어도 되는지
+function doubts(t) {
+  if (!t.type) return ['표에서 날짜·종목·수량 칸을 찾지 못했습니다'];
+  if (t.type === 'balance') return [];
+  const out = [], strange = [...new Set(t.out.filter(x => x.kind === '?' && x.qty > 0).map(x => x.word))];
+  if (t.trades.length && t.good < t.trades.length * 0.98) out.push('수량이나 단가를 읽지 못한 줄이 많습니다');
+  if (t.raw && t.checked < t.raw * 0.9) out.push('수량×단가가 금액과 맞지 않는 줄이 많습니다');
+  if ((t.byAI || (t.form && !t.form.hand)) && t.trades.length && !t.raw) out.push('금액 칸이 없어 수량과 단가를 검산하지 못했습니다');
+  if (!t.trades.length && !t.out.some(x => ['div', 'interest', 'fx', 'cashin', 'cashout', 'in', 'out', 'offer', 'corp'].includes(x.kind))) out.push('매수·매도를 찾지 못했습니다');
+  if (strange.length) out.push(`처음 보는 거래 종류: ${strange.slice(0, 5).join(', ')}`);
+  return out;
+}
+// 표 위에 적힌 조회기간과 기준일, 증권사
+const DATE_TEXT = '\\d{4}\\s*[-./년]?\\s*\\d{1,2}\\s*[-./월]?\\s*\\d{1,2}';
+function captionOf(before, extra = '') {
+  const text = before.flat().filter(v => v !== '').join(' ') + ' ' + extra, m = text.match(new RegExp(`(${DATE_TEXT})\\s*일?\\s*(?:~|∼|～|-|–|_|부터|to)+\\s*(${DATE_TEXT})`));
+  const a = m && dayOf(m[1].replace(/\s/g, '')), b = m && dayOf(m[2].replace(/\s/g, ''));
+  const one = text.match(new RegExp(`(?:기준일자?|조회일자?|평가일자?|잔고일자?|현재일자?)\\s*[:：)]?\\s*(${DATE_TEXT})`)) || extra.match(new RegExp(`(${DATE_TEXT})`));
+  return { from: a && b && a <= b ? a : '', to: a && b && a <= b ? b : '', asof: one ? dayOf(one[1].replace(/\s/g, '')) : '', broker: /메리츠|meritz/i.test(text) ? '메리츠' : /키움|영웅문|kiwoom/i.test(text) ? '키움' : '' };
+}
+
+// ── 3. 날짜 맞추기 ──
+const CLS_NAME = { KR: '국내', US: '미국', GOLD: '금현물', SILVER: '은' };
+const clsOf = t => ['US', 'GOLD', 'SILVER'].includes(t.market) ? t.market : 'KR';
+const addDay = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
+const isWeekend = d => [0, 6].includes(new Date(d + 'T00:00:00Z').getUTCDay());
+const daysApart = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) / 864e5;
+const isTrade = x => x.kind === 'buy' || x.kind === 'sell';
+const isMove = x => ['corp', 'in', 'out', 'offer'].includes(x.kind);   // 사고팔지 않았는데 수량이 바뀐 줄
+const total = (list, f) => list.reduce((n, x) => n + f(x), 0);
+const groupBy = (list, f) => { const m = new Map(); for (const x of list) { const k = f(x); m.has(k) ? m.get(k).push(x) : m.set(k, [x]); } return m; };
+
+// 장이 열린 날들. 종가가 있는 날이 장이 열린 날이고, 종가를 받지 못한 구간은 평일로 본다
+function calendar(hist, us, from, to) {
+  const days = new Set();
+  for (const k in hist) if (hist[k] && hist[k].closes && k.endsWith(us ? ':US' : ':KR') && !k.includes('=')) for (const d in hist[k].closes) days.add(d);
+  const known = [...days].sort(), first = known[0] || '9999', last = known[known.length - 1] || '';
+  for (let d = addDay(from, -20); d <= addDay(to, 20); d = addDay(d, 1)) if ((d < first || d > last) && !isWeekend(d)) days.add(d);
+  const list = [...days].sort(), at = d => { let a = 0, b = list.length; while (a < b) { const m = a + b >> 1; list[m] <= d ? a = m + 1 : b = m; } return a - 1; };   // d까지의 마지막 장
+  const pick = i => list[Math.max(0, Math.min(list.length - 1, i))];
+  return { list, back: (d, n) => pick(at(d) - n), before: d => pick(at(addDay(d, -1))), from: (d, n) => pick(at(addDay(d, -1)) + 1 - n) };   // from = d나 그 뒤의 첫 장에서 n번 앞
+}
+// 파일에 적힌 날짜 → 사고판 장의 날짜. lag = 몇 거래일 앞인지, 'k' = 한국 날짜로 적은 미국 거래 (새벽에 체결되면 전날 밤의 장)
+const LAG_NAME = { 0: '사고판 날', k: '사고판 날 (한국 날짜)', 1: '결제일 (1거래일 뒤)', 2: '결제일 (2거래일 뒤)', 3: '결제일 (3거래일 뒤)' };
+const tradedOn = (x, lag, cal) => lag === 'k' ? (x.time >= '12' ? cal.back(x.day, 0) : cal.before(x.day)) : cal.back(x.day, +lag);
+const closeAt = (hist, x, day) => { const h = hist[x.ticker + ':' + x.market]; return h && h.closes ? h.closes[day] || 0 : 0; };
+// 날짜 칸이 체결일인지 결제일인지는 증권사마다 다르다 → 그날 종가와 가장 가깝고 앱 기록의 날짜와 가장 많이 맞는 쪽으로 정한다
+function pickLag(p, hist, cal, known) {
+  const us = p.cls === 'US', trades = p.recs.filter(x => isTrade(x) && x.by === p.basis && x.ticker), both = trades.filter(x => x.settle);
+  let list = us ? (p.basis === 'sday' ? [2, 'k', 3, 0] : p.basis === 'date' ? [0, 'k', 2, 3] : [0, 'k']) : p.basis === 'sday' ? [2, 1, 3] : p.basis === 'date' ? (p.ledger ? [2, 0, 1, 3] : [0, 2, 1, 3]) : [0];
+  if (both.length && !us) list = both.every(x => x.settle === x.day) ? [2, 1, 3] : [0];
+  if (list.length < 2) return { lag: list[0], list, sure: true };
+  const app = new Map();
+  for (const e of journalLog) for (const t of (e.trades || [])) if (t.ticker && t.type !== 'adjust' && clsOf(t) === p.cls) {
+    const k = canonTicker(t.ticker, t.market) + '|' + t.type + '|' + cleanQty(t.qty);
+    app.has(k) ? app.get(k).push([sessionDay(e, t), t.price]) : app.set(k, [[sessionDay(e, t), t.price]]);
+  }
+  const rate = lag => {
+    const gaps = [];
+    let score = 0;
+    for (const x of trades) {
+      const day = tradedOn(x, lag, cal), close = closeAt(hist, p.cls === 'GOLD' ? { ticker: '411060', market: 'KR' } : x, day);
+      if (close) gaps.push(Math.log(x.price / close));
+      if ((app.get(x.ticker + '|' + x.kind + '|' + cleanQty(x.qty)) || []).some(([d, price]) => d === day && samePrice(price, x.price, x.market))) score += 3;
+    }
+    const mid = p.cls === 'GOLD' ? [...gaps].sort((a, b) => a - b)[gaps.length >> 1] || 0 : 0;   // 금은 1g 값을 받을 수 없어, 금 ETF와 같이 움직이는지로 본다
+    return score - total(gaps, g => Math.min(Math.abs(g - mid), 0.1) * 100);
+  };
+  const rated = list.map((lag, i) => ({ lag, score: rate(lag) - i * 1.5 + (lag === known ? 8 : 0) })).sort((a, b) => b.score - a.score);
+  return { lag: rated[0].lag, list, sure: rated[0].score - rated[1].score > 4 };
+}
+// 같은 양식이면 날짜 칸의 뜻도 같다. 거래가 몇 건 없어 분명하지 않은 파일은, 전에 확인해 둔 것(known)이나 함께 올린 같은 양식의 파일을 따른다
+const lagKey = p => signature(p.t.lay.names) + '|' + p.cls;
+function pickLags(parts, hist, cal, known = {}, mine = () => undefined) {
+  const told = new Map(Object.entries(known)), one = p => pickLag(p, hist, cal[p.cls === 'US' ? 'US' : 'KR'], told.get(lagKey(p))), first = parts.map(p => ({ p, got: one(p), my: mine(p) }));
+  for (const { p, got, my } of first) if (my !== undefined || got.sure) told.set(lagKey(p), my !== undefined ? my : got.lag);
+  for (const { p, got, my } of first) { const g = got.sure ? got : one(p); Object.assign(p, { lag: my !== undefined ? my : g.lag, lags: g.list, sure: g.sure || my !== undefined }); }
+}
+// 파일의 줄마다 사고판 날을 정한다. 입고·분할 같은 줄은 처리한 날이 곧 그날이다
+function dateEvents(p, cal, today) {
+  p.events = p.recs.filter(x => x.ticker && x.qty > 0 && (isTrade(x) || isMove(x))).map(x => ({ ...x, day: isTrade(x) && x.by === p.basis ? tradedOn(x, p.lag, cal) : cal.back(x.day, 0) }));
+  // 담은 기간: 조회기간이 적혀 있으면 그것으로, 없으면 첫 거래부터 마지막 거래까지
+  const days = p.events.map(x => x.day).sort();
+  let from = days[0] || '', to = days[days.length - 1] || '';
+  if (p.from) { const d = p.lag === 'k' ? cal.before(p.from) : cal.from(p.from, +p.lag); if (!from || d < from) from = d; }
+  // 파일을 받은 날의 거래는 다 들어 있지 않을 수 있으므로 그 전날까지만 (받은 날을 모르면 오늘 받은 것으로 본다)
+  const got = p.saved && p.saved < today ? p.saved : today, end = p.to && p.to < got ? p.to : p.to && addDay(got, -1);
+  if (end) { const d = p.lag === 'k' ? cal.before(end) : cal.back(end, +p.lag); if (d > to) to = d; }
+  p.range = from && to >= from ? [from, to] : null;
+}
+
+// ── 4. 앱 기록과 맞추기 ──
+// 파일이 담은 기간의 앱 기록은 파일의 거래로 바꾸고, 그 앞뒤의 기록과 이어 처음부터 다시 계산한다.
+// 수량이 맞으려면 '파일의 첫 거래 직전에 몇 주 있었는지'(시작 수량)만 정하면 된다 → 여러 근거로 정하고, 서로 다르면 묻는다
+const samePrice = (a, b, m) => Math.abs(a - b) <= Math.max(m === 'US' ? 0.0051 : 0.51, Math.abs(b) * 0.0005);
+// 거래를 계산에 넣는 자리(기록 id와 같은 단위). 국내는 장 마감, 미국은 현지 오후 = 다음 날 새벽 5시(한국)
+const PLACE = { KR: { start: 'T08:00:00+09:00', trade: 'T15:30:00+09:00', end: 'T20:00:00+09:00' }, US: { start: 'T00:30:00Z', trade: 'T20:00:00Z', end: 'T23:30:00Z' } };
+const placeOf = (day, cls, when = 'trade') => Date.parse(day + PLACE[cls === 'US' ? 'US' : 'KR'][when]);
+const BARE = '(미지정)', homeOf = p => p.acct === BARE ? '' : p.acct;   // 계좌 이름 없이 넣어 둔 종목들
+const LEFT_OUT = '-', NEAR_DAYS = 5, AVG_GAP = 0.004;   // 이 파일은 넣지 않음 / 날짜를 잘못 적은 기록을 찾을 때 며칠까지 볼지 / 평단이 이만큼 다르면 다른 것으로 본다 (수수료를 넣은 평단은 같은 것으로)
+const naturalAt = x => Number(x.t.seq || x.e.id) || 0;
+const flowOf = x => signOf(x) * x.qty;
+
+// 파일에 적힌 계좌번호 둘이 서로 다른 계좌인지 (모르거나 가려져 있으면 같은 것으로 본다)
+const acctKey = no => String(no || '').replace(/[^\dxX*]/g, '').replace(/x/gi, '*') || flat(no);
+function otherAcct(a, b) {
+  const [x, y] = [acctKey(a), acctKey(b)].sort((p, q) => p.length - q.length), digits = v => /\d/.test(v);
+  if (!x || !y || x === y || digits(x) !== digits(y)) return false;
+  return x.length === y.length ? [...x].some((c, i) => c !== y[i] && c !== '*' && y[i] !== '*') : !(y.startsWith(x) || y.endsWith(x.slice(-3)));
+}
+// 여러 파일에 겹쳐 든 거래는 한 번만 센다. 같은 날·같은 종목의 합계가 같으면 같은 거래이고, 다르면 없는 줄만 더한다 (계좌번호가 다르면 다른 거래다)
+function mergeEvents(parts) {
+  const out = [], taken = new Map(), slot = x => [x.day, x.ticker, x.kind].join('|'), sig = x => cleanQty(x.qty) + '|' + Math.round(x.price * 100);
+  [...parts].sort((a, b) => (b.t.leftOk > 0) - (a.t.leftOk > 0) || b.t.timed - a.t.timed || b.events.length - a.events.length).forEach((p, n) => {
+    for (const [k, list] of groupBy(p.events, slot)) {
+      const all = taken.get(k) || [], had = all.filter(h => !otherAcct(h.no, p.no)), qty = total(list, x => x.qty), left = new Map(), add = [];
+      for (const h of had) for (const [s, c] of h.sigs) left.set(s, (left.get(s) || 0) + c);
+      if (had.length && Math.abs(total(had, h => h.qty) - qty) < QTY_EPS) continue;
+      for (const x of list) { const s = sig(x), c = left.get(s) || 0; if (c) left.set(s, c - 1); else add.push(x); }
+      const next = { no: p.no, qty: 0, sigs: new Map() };
+      for (const x of add) { next.qty += x.qty; next.sigs.set(sig(x), (next.sigs.get(sig(x)) || 0) + 1); x.n = n; delete x.appFx; out.push(x); }
+      taken.set(k, [...all, next]);
+    }
+  });
+  const timed = out.every(x => x.time || !isTrade(x));
+  return out.sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : timed && a.time && b.time && a.time !== b.time ? (a.time < b.time ? -1 : 1) : a.n - b.n || a.i - b.i);
+}
+// '잔고수량' 칸이 있는 파일: 종목마다 첫 줄 직전의 수량(want)을 안다. 중간에 끊긴 곳(빠진 줄)이 있으면 그다음 줄에도 적는다
+function markLeft(parts) {
+  for (const p of parts) for (const rows of groupBy(p.events.filter(x => x.left !== null && x.left !== undefined && signOf(x)), x => x.ticker).values()) {
+    const runs = [];
+    for (const x of [...rows].sort((a, b) => a.i - b.i)) {
+      const last = runs[runs.length - 1], prev = last && last[last.length - 1];
+      if (prev && Math.abs(prev.left + flowOf(x) - x.left) < QTY_EPS) last.push(x); else runs.push([x]);
+    }
+    for (const r of runs) [...r].sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : a.i - b.i)[0].want = cleanQty(r[0].left - flowOf(r[0]));
+  }
+}
+// 파일의 종목이 앱에서 어느 종목인지. 코드 없이 이름으로 넣어 둔 종목도 같은 종목으로 본다
+function appStock(acct, x, known) {
+  const me = { acct, ticker: canonTicker(x.ticker, x.market), market: x.market, name: x.name || x.ticker }, key = tradeKey(me), mine = known.get(acct) || [];
+  const same = mine.find(s => s.key === key) || mine.find(s => nameOnly(s.s) && sameMoney(s.s, me) && sameName(s.s, me));
+  return same ? { acct, ticker: canonTicker(same.s.ticker, same.s.market), market: same.s.market, name: same.s.name || me.name, key: same.key } : { ...me, key };
+}
+const chainsOf = log => { const m = groupBy(bySaveOrder(log).flatMap(e => (e.trades || []).filter(t => t.ticker).map(t => ({ e, t }))), x => tradeKey(x.t)); for (const c of m.values()) inOrder(c); return m; };
+
+// 파일과 앱 기록을 견주어, 넣었을 때 어떻게 되는지 계산만 한다 (아무것도 저장하지 않음).
+// job = { parts: 거래 파일들, balances: 잔고 파일들 { acct, cls, asof, rows }, hist: 종가, cal: { KR, US }, today, answers }
+//   answers = { now: 종목 → 직접 확인한 지금 { qty, avg }, avg: 종목 → 시작 평단 { avg, fx }, keep: 지우지 않을 앱 기록들('-…'는 지울 것), move: 다른 계좌에서 지울 기록들, real: 계좌|해 → 'file' | 'diff' | 'keep' }
+function planFiles(job) {
+  const base = journalBaseline;
+  try {
+    let freed = null;
+    if (base) {
+      // 기준점으로 잠근 기록도 다시 계산해야 한다. 풀면 수량이 달라지는 종목에는 지금 수량을 남긴다 (clearJournalBaseline과 같은 방법)
+      const had = new Set(runCheck().diff.map(it => it.key));
+      journalBaseline = null; checkCache = null;
+      const now = runCheck(), kept = new Set(Object.keys(base.holdings || {}).map(k => k.slice(0, k.lastIndexOf('|'))));
+      freed = { had, list: [...now.diff.filter(it => !had.has(it.key)), ...now.lost.filter(l => kept.has(l[0])).flatMap(l => l[1])] };
+    }
+    return { ...planOpen(job, freed), freed: !!base };
+  } finally { journalBaseline = base; checkCache = null; }
+}
+function planOpen(job, freed) {   // freed = 기준점을 풀면서 계산하는 것이면 { had: 그 전부터 어긋나 있던 종목들, list: 풀면 어긋나는 종목들 }
+  const { answers } = job, res = { same: 0, changes: [], gone: [], strays: [], asks: [], noAvg: [], checks: [], warns: [], real: [], odd: [], idle: [], hand: [], memos: new Set() };   // memos = 옮길 곳이 없어 함께 지워지는 메모가 있는 기록
+  const known = groupBy([...pf, ...journalLog.flatMap(e => e.trades || [])].filter(s => s.ticker).map(s => ({ s, key: tradeKey(s) })), x => x.s.acct || '');
+  const was = chainsOf(journalLog);
+
+  // ① 계좌·시장별로 모은다
+  const balances = job.balances.filter(b => b.acct && b.acct !== LEFT_OUT).map(b => ({ ...b, acct: homeOf(b) }));
+  const groups = [...groupBy(job.parts.filter(p => p.acct && p.acct !== LEFT_OUT && p.events.length), p => homeOf(p) + '|' + p.cls)].map(([id, parts]) => {
+    // 증권사 계좌 둘을 앱의 한 계좌로 모으면, 한쪽 파일의 잔고수량은 앱의 수량이 아니다
+    if (parts.some(a => parts.some(b => otherAcct(a.no, b.no)))) for (const p of parts) for (const x of p.events) { x.left = null; delete x.hint; }
+    markLeft(parts);
+    const g = { id, acct: homeOf(parts[0]), cls: parts[0].cls, parts, events: mergeEvents(parts), ranges: parts.map(p => p.range).filter(Boolean).sort((a, b) => a[0] < b[0] ? -1 : 1) };
+    g.events.forEach((x, i) => { x.rank = i; });
+    g.sides = new Set(g.events.filter(isTrade).map(x => x.kind));
+    const seen = new Set(g.events.map(x => x.ticker)), mine = new Set(), inside = day => g.ranges.some(([a, b]) => day >= a && day <= b);
+    for (const [key, chain] of was) if (chain.some(({ e, t }) => (t.acct || '') === g.acct && clsOf(t) === g.cls && t.type !== 'adjust' && inside(sessionDay(e, t)))) mine.add(key);
+    g.only = seen.size === 1 && mine.size > 2 ? [...seen][0] : '';   // 한 종목만 조회해서 받은 파일이면 그 종목만 맞춘다
+    const loose = parts.some(p => p.loose);   // 어느 종목인지 모르는 이름이 섞여 있으면, 파일에 나오지 않은 앱 종목이 바로 그것일 수 있으므로 그대로 둔다
+    g.covers = (day, ticker) => inside(day) && (!g.only || g.only === ticker) && (!loose || seen.has(ticker));
+    return g;
+  });
+  for (const b of balances) if (!groups.some(g => g.acct === b.acct && g.cls === b.cls)) groups.push({ id: b.acct + '|' + b.cls, acct: b.acct, cls: b.cls, parts: [], events: [], ranges: [], covers: () => false, sides: new Set() });
+  res.groups = groups;
+
+  // ② 종목마다 파일의 거래와 앱 기록의 짝을 짓는다
+  const keys = new Map(), keyOf = (id, g) => {
+    if (!keys.has(id.key)) keys.set(id.key, { ...id, g, cls: clsOf(id), file: [], drop: new Set(), fixed: new Set(), lost: new Set(), pairs: new Map(), gone: 0, checks: [], hand: [], app: (was.get(id.key) || []).map(({ e, t }) => ({ e, t, day: t.type === 'adjust' ? e.date : sessionDay(e, t), id: tidOf(e, t) })) });
+    return keys.get(id.key);
+  };
+  const idOf = s => ({ acct: s.acct || '', ticker: canonTicker(s.ticker, s.market), market: s.market, name: s.name || s.ticker, key: tradeKey(s) });
+  for (const g of groups) {
+    const ids = new Map(), stock = x => { if (!ids.has(x.ticker)) ids.set(x.ticker, appStock(g.acct, x, known)); return ids.get(x.ticker); };
+    for (const x of g.events) keyOf(stock(x), g).file.push(x);
+    for (const chain of was.values()) {
+      const s = chain[0].t;
+      if ((s.acct || '') === g.acct && clsOf(s) === g.cls && chain.some(({ e, t }) => g.covers(t.type === 'adjust' ? e.date : sessionDay(e, t), canonTicker(t.ticker, t.market)))) keyOf(idOf(s), g);
+    }
+    for (const b of balances.filter(b => b.acct === g.acct && b.cls === g.cls)) {
+      // 지난 날의 잔고는 그 뒤의 거래내역이 함께 있어야 쓸 수 있다
+      const since = g.parts.map(p => p.from || (p.range && addDay(p.range[0], -31)) || '9999').sort()[0] || '9999';
+      if (b.asof < addDay(job.today, -7) && since > addDay(b.asof, 5)) { res.idle.push(b); continue; }
+      const seen = new Set();
+      for (const r of b.rows) { const k = keyOf(stock(r), g); seen.add(k); if (!r.unsure) k.checks.push({ bal: b, asof: b.asof, qty: r.qty, avg: r.avg, fx: r.fx || 0 }); }
+      if (b.loose) continue;
+      // 잔고 파일에 없는 종목은 0주다 (이름으로만 넣어 둔 비상장 종목 등은 그대로 둔다)
+      for (const s of pf) if ((s.acct || '') === g.acct && clsOf(s) === g.cls && s.market !== 'MANUAL') keyOf(idOf(s), g);
+      for (const k of keys.values()) if (k.g === g && !seen.has(k) && k.market !== 'MANUAL') k.checks.push({ bal: b, asof: b.asof, qty: 0, avg: 0, fx: 0 });
+    }
+    const mine = [...keys.values()].filter(k => k.g === g);
+    for (const k of mine) pairUp(k, g, res, answers);
+    const lost = total(res.gone.filter(x => x.k.g === g && !x.lone && !x.manual), x => x.rows), all = total(mine, k => k.app.filter(a => a.t.type !== 'adjust' && g.covers(a.day, k.ticker)).length);
+    if (lost > 3 && lost > all * 0.4) res.odd.push({ g, lost, all });
+  }
+  for (const [key, now] of answers.now) if (keys.has(key)) keys.get(key).checks.push({ asof: '9999-12-31', qty: now.qty, avg: now.avg || 0, fx: 0, typed: true });
+  findStrays(keys, keyOf, idOf, groups, was, res, answers);
+  // 지난번에 넣은 그대로인 종목은 손대지 않는다 (같은 파일을 몇 번 넣어도 그대로이도록)
+  for (const k of keys.values()) if (k.still === k.drop.size && k.file.length && !k.checks.length && !answers.avg.has(k.key)) { k.file = []; k.drop.clear(); }
+
+  // ③ 새 기록 목록: 바뀔 거래를 뺀 나머지. 파일의 거래와 '수량 맞춤'은 종목마다 계산하면서 더한다
+  const drop = new Set([...keys.values()].flatMap(k => [...k.drop])), from = new Map(), auto = new Set(), empty = [], log = [];
+  for (const e of journalLog) {
+    const trades = e.trades || [];
+    if (!trades.some(t => t.ticker && keys.has(tradeKey(t)))) { log.push(e); continue; }
+    const left = trades.filter(t => !drop.has(t));
+    if (!left.length) { empty.push(e); continue; }
+    // 줄이 빠져 순서가 바뀌어도 다른 기록이 가리키는 이름(tidOf)이 그대로이도록 이름을 적어 둔다
+    const copy = { ...e, trades: left.map(t => { const c = { ...t, ...(left.length < trades.length && !t.tid && { tid: tidOf(e, t) }) }; from.set(c, t); return c; }) };
+    if (e.title === generateJournalTitle(trades)) auto.add(copy);
+    log.push(copy);
+  }
+  const used = new Set(log.flatMap(e => [String(e.id), ...(e.trades || []).map(t => String(t.seq || ''))])), now = Date.now();
+  const newId = (day, cls, when) => { let n = Math.min(placeOf(day, cls, when), now); while (used.has(String(n))) n++; used.add(String(n)); return String(n); };
+  const made = new Map(), make = (id, day, cls, when, title) => {
+    if (!made.has(id)) made.set(id, { id: newId(day, cls, when), date: day > job.today ? job.today : day, time: '', title, desc: '', trades: [] });
+    return made.get(id);
+  };
+  const plan = { log: null, positions: [], realized: {}, closed: {}, oversold: [], filled: [], laterShort: [], short: new Set(), later: { count: 0, before: 0, after: 0 }, past: [], entry: null }, rank = new Map();
+  const ctx = {
+    job, res, plan, was, now: chainsOf(log), from, rank, freed, fxOn: day => rateOn(job, day),
+    fileEntry: (g, day) => { const e = make(g.id + '|' + day, day, g.cls, 'trade', ''); e.file = [g.ranges[0][0], g.ranges[g.ranges.length - 1][1]]; return e; },
+    fixEntry: (k, day, when, why) => make([k.cls, day, when, why].join('|'), day, k.cls, when, '수량 맞춤: ' + why),
+    handEntry: (k, e, day, when) => { const n = make([e.id, k.cls, day, when].join('|'), day, k.cls, when, e.title || '수량 맞춤'); if (!n.desc) Object.assign(n, { desc: e.desc || '', time: e.time || '' }); return n; },
+  };
+  const live = [...keys.values()].filter(k => k.file.length || k.drop.size || k.checks.length), pre = new Map(live.map(k => [k, prepare(k, ctx)]));
+  // 잔고 파일이 며칠 앞까지의 거래를 담았는지: 결제된 것만 센 잔고이거나 한국 날짜로 적은 미국 잔고이면 기준일보다 앞이다. 한 파일의 종목들이 가장 많이 맞는 쪽으로 정한다
+  for (const bal of balances) {
+    const fit = live.map(k => [pre.get(k), k.checks.find(c => c.bal === bal)]).filter(([, c]) => c).map(([x, c]) => [0, 1, 2, 3].map(n => x.fits(c, n)));
+    const more = n => total(fit, f => f[n] && !f[0] ? 1 : 0), less = n => total(fit, f => f[0] && !f[n] ? 1 : 0);
+    bal.back = [1, 2, 3].filter(n => more(n) >= 2 && more(n) >= 4 * less(n)).sort((x, y) => more(y) - less(y) - more(x) + less(x) || x - y)[0] || 0;   // 한 종목만 다르면 그 종목의 기록이 틀린 것일 수 있다. 기준일까지 세어야 맞는 종목이 있으면 그쪽이 맞다
+  }
+  for (const k of live) rebuild(k, ctx, k.checks.some(c => c.bal && c.bal.back) ? prepare(k, ctx) : pre.get(k));
+
+  // ④ 새 기록을 더하고 제목을 붙인다. 지운 기록에 적어 둔 메모와 제목은 같은 종목이 든 가까운 날의 새 기록으로 옮긴다
+  const news = [...made.values()];
+  for (const e of news) e.trades.sort((a, b) => (rank.get(a) || 0) - (rank.get(b) || 0));
+  plan.links = new Map();
+  const mate = e => { for (const t of e.trades) { const k = keys.get(tradeKey(t)), f = k && k.pairs.get(t), n = f && made.get(k.g.id + '|' + f.day); if (n) return n; } return made.get([...made.keys()].find(id => id.startsWith(e.id + '|'))); };
+  for (const e of empty) {
+    const mine = new Set(e.trades.map(tradeKey)), near = mate(e) || news.filter(n => n.file && daysApart(n.date, e.date) <= NEAR_DAYS && n.trades.some(t => mine.has(tradeKey(t)))).sort((a, b) => daysApart(a.date, e.date) - daysApart(b.date, e.date))[0];
+    if (!near) { if (e.desc) res.memos.add(e); continue; }
+    plan.links.set(e.id, near.id);
+    if (e.desc && !near.desc.includes(e.desc)) near.desc = near.desc ? near.desc + '\n' + e.desc : e.desc;
+    if (e.title && !e.file && e.title !== generateJournalTitle(e.trades) && !e.trades.some(t => t.type === 'adjust')) near.title = near.title ? near.title + ' · ' + e.title : e.title;
+  }
+  for (const e of news) if (!e.title) e.title = e.trades.length > 4 ? '증권사 파일로 넣은 거래' : generateJournalTitle(e.trades);
+  for (const e of auto) e.title = generateJournalTitle(e.trades);
+  const loose = freed ? freed.list.filter(it => !live.some(k => k.key === it.key)) : [];
+  // (지금 수량을 남기는 것이므로 어느 기록보다도 뒤에 온다)
+  if (loose.length) log.push({ id: String([...used].reduce((m, n) => Math.max(m, Number(n) || 0), now - 1) + 1), date: job.today, time: '', title: `수량 맞춤: 기준점 해제 (${loose.length}개 종목)`, desc: '', trades: loose.map(it => { const t = adjustTrade(it, it.app); takeSnap(t, it.app); return t; }) });
+  plan.log = [...log, ...news];
+  Object.assign(res, { plan, keys, made: news });
+  chooseRealized(res, job);
+  return res;
+}
+
+// 한 종목의 파일 거래와 앱 기록을 날짜·매수매도별로 묶어 짝짓는다. 파일이 담은 기간의 앱 기록은 모두 뺀다 (남기기로 한 것만 둔다)
+function pairUp(k, g, res, answers) {
+  const id = (d, side) => d + '|' + side, sum = (list, side, day, of) => ({ list, side, day, qty: cleanQty(total(list, x => of(x).qty)), amt: total(list, x => of(x).qty * of(x).price) });
+  const F = new Map([...groupBy(k.file.filter(isTrade), x => id(x.day, x.kind))].map(([i, l]) => [i, sum(l, l[0].kind, l[0].day, x => x)]));
+  const A = new Map([...groupBy(k.app.filter(a => a.t.type !== 'adjust'), a => id(a.day, a.t.type))].map(([i, l]) => [i, sum(l, l[0].t.type, l[0].day, x => x.t)]));
+  const price = x => x.amt / x.qty, like = (a, f) => Math.abs(a.qty - f.qty) < QTY_EPS && samePrice(price(a), price(f), k.market), gap = (a, f) => daysApart(a.day, f.day);
+  const left = m => [...m.values()].filter(x => !x.pair), link = (a, f, how) => { a.pair = f; f.pair = a; f.how = how; }, inside = a => g.covers(a.day, k.ticker);
+  // 사고팔기 전에 저장한 기록은 그 거래일 수 없다
+  const saved = a => Math.min(...a.list.map(x => savedAt(x.e, x.t))), could = (a, f) => saved(a) < 1e12 || saved(a) >= Date.parse(f.day + 'T00:00:00+09:00'), soon = (a, f) => could(a, f) && saved(a) < Date.parse(f.day + 'T00:00:00+09:00') + 30 * 864e5;
+  const nearest = (f, ok) => left(A).filter(a => a.side === f.side && could(a, f) && ok(a)).sort((x, y) => gap(x, f) - gap(y, f))[0];
+  for (const [i, f] of F) { const a = A.get(i); if (a && like(a, f)) link(a, f, 'same'); }
+  // 날짜만 다른 것: 늦게 적었거나, 미국 거래를 한국 날짜로 적었거나, 거래한 지 얼마 안 되어 저장했는데 달이나 해를 잘못 적은 것
+  for (const f of left(F)) { const a = nearest(f, a => like(a, f) && (gap(a, f) <= NEAR_DAYS || soon(a, f))); if (a) link(a, f, 'date'); }
+  // 나눠 적은 것: 몇 개를 더하면 그날 파일의 합계와 같다 (그중 하나의 날짜를 잘못 적었거나, 하나를 두 번 적은 경우)
+  for (const f of left(F)) {
+    const near = left(A).filter(a => a.side === f.side && (a.day === f.day || (could(a, f) && (gap(a, f) <= NEAR_DAYS || soon(a, f))))).sort((x, y) => gap(x, f) - gap(y, f)).flatMap(a => a.list.map(x => ({ a, x }))).filter(({ x }) => x.t.qty < f.qty).slice(0, 10);
+    for (let bits = 3; near.length > 1 && bits < 1 << near.length; bits++) {
+      const some = near.filter((_, i) => bits >> i & 1), all = sum(some.map(y => y.x), f.side, f.day, x => x.t);
+      if (some.length < 2 || !like(all, f)) continue;
+      link(all, f, 'date');
+      for (const { a, x } of some) { Object.assign(a, sum(a.list.filter(y => y !== x), a.side, a.day, y => y.t)); if (!a.list.length) a.pair = f; }
+      break;
+    }
+  }
+  for (const f of left(F)) { const a = A.get(id(f.day, f.side)); if (a && !a.pair) link(a, f, 'fix'); }
+  for (const f of left(F)) { const a = nearest(f, a => gap(a, f) <= 3 && ((inside(a) && Math.abs(a.qty - f.qty) < QTY_EPS) || samePrice(price(a), price(f), k.market))); if (a) link(a, f, 'fix'); }
+  // 날짜를 잘못 적어 파일이 담은 기간 바깥에 있는 기록: 어느 날 체결의 전부나 일부와 수량·단가가 같고 그 직후에 저장했으면 같은 거래다. 그대로 두면 두 번 세게 된다
+  const start = d => Date.parse(d + 'T00:00:00+09:00'), part = (f, t) => { const l = f.list.slice(0, 10); for (let bits = 1; bits < 1 << l.length; bits++) { const some = l.filter((_, i) => bits >> i & 1), q = total(some, x => x.qty); if (Math.abs(q - t.qty) < QTY_EPS && samePrice(total(some, x => x.qty * x.price) / q, t.price, k.market)) return true; } return false; };
+  for (const a of left(A)) if (!inside(a)) for (const x of [...a.list]) {
+    const { t } = x, when = savedAt(x.e, t), had = f => f.pair ? f.pair.qty : 0, twin = f => f.pair && f.pair.list.some(y => y.day === x.day && y.t.qty === t.qty && y.t.price === t.price && Math.abs(savedAt(y.e, y.t) - when) < 864e5);
+    const f = when > 1e12 && [...F.values()].filter(f => f.side === a.side && when >= start(f.day) && when < start(f.day) + 30 * 864e5).sort((y, z) => z.day < y.day ? -1 : 1)
+      .find(f => twin(f) || (had(f) + t.qty <= f.qty + QTY_EPS && (part(f, t) || (f.pair && Math.abs(had(f) + t.qty - f.qty) < QTY_EPS && Math.abs(t.price / price(f) - 1) < 0.15))));
+    if (!f) continue;
+    if (twin(f)) k.guess = true;   // 같은 기록을 두 번 적은 것으로 보인다 (확인을 받는다)
+    else { const all = sum([...(f.pair ? f.pair.list : []), x], f.side, f.pair ? f.pair.day : a.day, y => y.t); link(all, f, like(all, f) ? 'date' : 'fix'); }
+    k.drop.add(t);
+    k.pairs.set(t, f);
+    Object.assign(a, sum(a.list.filter(y => y !== x), a.side, a.day, y => y.t));
+    if (!a.list.length) a.pair = f;
+  }
+  // 파일이 끝난 뒤의 날짜로 적혀 있지만 수량이 같고 저장한 때가 가까운 것, 기간 바깥의 날짜이지만 거래한 날 바로 저장했고 단가가 같은 것:
+  // 날짜와 함께 단가나 수량을 잘못 적은 같은 거래일 수 있다 (확인을 받는다)
+  for (const f of left(F)) { const a = nearest(f, a => soon(a, f) && (Math.abs(a.qty - f.qty) < QTY_EPS ? Math.abs(price(a) / price(f) - 1) < 0.15 : !inside(a) && saved(a) < start(f.day) + 2 * 864e5 && samePrice(price(a), price(f), k.market))); if (a) { link(a, f, 'fix'); k.guess = true; } }
+
+  const say = (how, a, f) => ({ how, k, side: (f || a).side, day: (f || a).day, was: a && { day: a.day, qty: a.qty, price: price(a) }, now: f && { day: f.day, qty: f.qty, price: price(f) }, rows: f ? f.list.length : a.list.length });
+  for (const f of F.values()) {
+    if (f.how === 'same') res.same += f.list.length; else res.changes.push(say(f.how || 'new', f.pair, f));
+    if (!f.pair) continue;
+    for (const a of f.pair.list) { k.drop.add(a.t); k.pairs.set(a.t, f); if (f.how === 'fix') k.fixed.add(a.t); }
+    // 맞는 기록에 적혀 있던 거래일 환율은 그대로 쓴다 (다시 받은 환율과 끝자리가 달라 실현손익이 바뀌지 않게)
+    const fx = f.how === 'same' && f.pair.list.every(a => a.t.avgFx > 0 && !a.t.fxGuess) ? total(f.pair.list, a => a.t.price * a.t.qty * a.t.avgFx) / f.pair.amt : 0;
+    if (fx) for (const x of f.list) x.appFx = trim(fx);
+  }
+  for (const a of left(A)) {
+    if (!inside(a)) continue;
+    const ids = a.list.map(x => x.id), lone = !g.sides.has(a.side), manual = k.market === 'MANUAL' && !k.file.length;   // 매도만 담긴 파일이면 매수 기록은 그대로 둔다
+    const keep = lone || manual ? !ids.some(i => answers.keep.has('-' + i)) : ids.some(i => answers.keep.has(i));
+    res.gone.push({ ...say('gone', a), ids, keep, lone, manual, list: a.list });
+    if (!keep) { k.gone += a.list.length; for (const x of a.list) { k.drop.add(x.t); k.lost.add(x.t); } }
+  }
+  // 이 기간에 직접 맞춘 수량은 파일로 다시 계산하므로 뺀다 (그때의 수량은 시작 수량을 정하는 근거로 쓴다)
+  // 사람이 고친 것은 따로 모아, 그때의 수량이 파일과 맞으면 고쳐 둔 평단과 환율을 남긴다
+  if (k.file.length || k.drop.size) for (const a of k.app) if (a.t.type === 'adjust' && inside(a)) { k.drop.add(a.t); if (!a.t.firm && a.t.move === undefined) k.hand.push(a); }
+
+  // 지난번에 파일로 넣은 그대로인지: 거래·수수료·세금·입출고가 모두 같고 새로 알려 주는 것이 없다
+  const even = (f, c) => Math.abs(total(f.list, x => x[c] || 0) - total(f.pair.list, a => a.t[c] || 0)) < (k.market === 'US' ? 0.01 : 1);
+  const shift = new Map([...groupBy(k.file.filter(isMove), x => x.day)].map(([d, l]) => [d, cleanQty(total(l, flowOf))])), moved = new Map([...groupBy(k.app.filter(a => a.t.move !== undefined && inside(a)), a => a.day)].map(([d, l]) => [d, cleanQty(total(l, a => a.t.move))]));
+  if (k.file.length && !k.gone && !k.guess && k.file.every(x => x.want === undefined) && [...F.values()].every(f => f.how === 'same' && f.pair.list.every(a => a.e.file) && even(f, 'fee') && even(f, 'tax'))
+    && shift.size === moved.size && [...shift].every(([d, q]) => moved.has(d) && Math.abs(moved.get(d) - q) < QTY_EPS)) k.still = k.drop.size;
+}
+// 파일에는 있는데 이 계좌의 앱 기록에는 없고, 파일이 없는 다른 계좌에 똑같은 거래가 적혀 있는 것 = 계좌를 잘못 고른 기록일 수 있다.
+// 두 계좌에서 똑같이 산 것일 수도 있으므로 고르기 전에는 건드리지 않는다
+function findStrays(keys, keyOf, idOf, groups, was, res, answers) {
+  const taken = new Set();
+  for (const c of res.changes.filter(c => c.how === 'new')) for (const [key, chain] of was) {
+    const s = chain[0].t;
+    if (c.stray || (s.acct || '') === c.k.acct || stockKey(s) !== stockKey(c.k)) continue;
+    const g = groups.find(x => x.acct === (s.acct || '') && x.cls === clsOf(s));
+    for (const { e, t } of chain) {
+      if (t.type !== c.side || Math.abs(t.qty - c.now.qty) > QTY_EPS || !samePrice(t.price, c.now.price, t.market) || taken.has(t)) continue;
+      const day = sessionDay(e, t), id = tidOf(e, t);
+      if (daysApart(day, c.day) > 1 || (g && g.covers(day, canonTicker(t.ticker, t.market)))) continue;   // 그 계좌의 파일이 있으면 그쪽에서 이미 정해졌다
+      taken.add(t);
+      c.stray = { c, id, key, acct: s.acct || '', day, on: answers.move.has(id) };
+      res.strays.push(c.stray);
+      if (c.stray.on) keyOf(idOf(s), g || { id: '', acct: s.acct || '', cls: clsOf(s), covers: () => false, events: [], parts: [], ranges: [], sides: new Set() }).drop.add(t);
+      break;
+    }
+  }
+}
+
+const movedBy = g => !!g && Math.abs(g.to.qty - g.from.qty) > QTY_EPS;
+const rateOn = (job, day) => { const hit = closeOn(job.hist['USDKRW:FX'], day); return hit ? Math.round(hit.close * 100) / 100 : 0; };
+const trim = v => Math.round(v * 1e6) / 1e6;
+// 기록 없이 수량이 바뀐 곳을 찾는다. 앱의 traceChain은 기록만 더해도 지금 수량이 되면 그런 곳을 무시하는데, 뒤에 '수량 맞춤'이 있으면 언제나 그렇게 되므로 '수량 맞춤'에서 끊어서 본다
+function traceAll(chain, cur) {
+  const cuts = chain.map((x, i) => i && x.t.type === 'adjust' && hasSnap(x.t) ? i : 0).filter(Boolean).reverse(), out = { gaps: new Map(), basis: new Map(), lacks: [] };
+  let hi = chain.length, end = cur;
+  for (const lo of [...cuts, 0]) {
+    const one = traceChain(chain.slice(lo, hi), end);
+    if (hi === chain.length) { out.c = one.c; out.endGap = one.endGap; } else if (one.endGap) out.gaps.set(chain[hi].t, one.endGap);
+    for (const m of ['gaps', 'basis']) for (const [t, v] of one[m]) out[m].set(t, v);
+    out.lacks.unshift(...one.c.lacks);
+    out.opening = one.opening;
+    if (lo) { end = snapOf(chain[lo].t); hi = lo; }
+  }
+  return out;
+}
+// 한 종목의 거래를 한 줄로 늘어놓고, 다시 계산할 곳(b)과 그 앞의 상태, 시작 수량의 근거(says)를 모은다
+function prepare(k, ctx) {
+  const { job } = ctx, cal = job.cal[k.cls === 'US' ? 'US' : 'KR'], changed = k.file.length > 0 || k.drop.size > 0;
+  const cur = heldState(k.key), chain = ctx.was.get(k.key) || [], old = traceAll(chain, cur), typed = typedUntil(k.key, chain), firstDrop = chain.findIndex(x => k.drop.has(x.t));
+
+  // 파일의 거래: 이어진 같은 쪽 체결은 한 거래로 합친다
+  const fresh = [];
+  for (const x of k.file) {
+    const last = fresh[fresh.length - 1], join = last && last.day === x.day && x.want === undefined;
+    if (join && isMove(x) && last.move) last.move.push(x);
+    else if (join && last.run && last.run.kind === x.kind) { const r = last.run; r.amt += x.price * x.qty; r.qty = cleanQty(r.qty + x.qty); r.fee += x.fee; r.tax += x.tax; r.price = r.amt / r.qty; }
+    else fresh.push({ day: x.day, qty: 0, want: x.want, ...(isMove(x) ? { move: [x] } : { run: { ...x, amt: x.price * x.qty } }) });
+    const f = fresh[fresh.length - 1];
+    if (x.hint !== undefined && f.hint === undefined) f.hint = cleanQty(x.hint - flowOf(x) - f.qty);
+    f.qty = cleanQty(f.qty + flowOf(x));
+  }
+  // 남겨 둔 앱 기록이 파일의 몇 번째 거래 뒤에 오는지 날짜로 정한다. '수량 맞춤'은 저장한 때가 자리이고, 그 앞뒤의 거래가 서로 넘나들지 않게 한다
+  const kept = (ctx.now.get(k.key) || []).map(({ e, t }, n) => {
+    const src = ctx.from.get(t), i = chain.findIndex(x => x.t === src), pin = t.type === 'adjust', day = pin ? e.date : sessionDay(e, src);
+    return { e, t, src, n, pin, day, late: firstDrop >= 0 && i > firstDrop, gap: old.gaps.get(src), spot: fresh.filter(f => pin ? placeOf(f.day, k.cls) < naturalAt({ e, t }) : f.day < day || (f.day === day && t.type === 'sell')).length };
+  });
+  for (let i = 0, lo = 0; i < kept.length; i++) if (kept[i].pin) lo = Math.max(lo, kept[i].spot); else kept[i].spot = Math.max(kept[i].spot, lo);
+  for (let i = kept.length - 1, hi = Infinity; i >= 0; i--) if (kept[i].pin) hi = Math.min(hi, kept[i].spot); else kept[i].spot = Math.min(kept[i].spot, hi);
+  kept.sort((a, b) => a.spot - b.spot || a.n - b.n);
+  const line = [];
+  for (let s = 0, j = 0; s <= fresh.length; s++) {
+    while (j < kept.length && kept[j].spot === s) {
+      const x = kept[j++];
+      x.late = x.late || line.some(y => !y.t);
+      if (x.late && movedBy(x.gap)) line.push({ set: x.gap, day: x.day, late: true });   // 기록 없이 직접 고친 수량: 그때의 실제 수량으로 본다
+      line.push(x);
+    }
+    if (s < fresh.length) line.push(fresh[s]);
+  }
+  if (changed && movedBy(old.endGap) && line.length && line[line.length - 1].late) line.push({ set: old.endGap, day: job.today, late: true, end: true });
+  let b = line.findIndex(x => !x.t || x.late);   // 여기부터 다시 계산한다
+  if (b < 0) b = line.length;
+  // 잔고 파일은 그날까지의 거래 뒤에 놓는다
+  const dayOf = (c, back) => back ? cal.back(c.asof, back) : c.asof > job.today ? job.today : c.asof, cut = (c, back = 0) => { let i = line.length; if (back || c.asof < job.today) while (i > 0 && line[i - 1].day > dayOf(c, back)) i--; return i; };
+  for (const c of [...k.checks].sort((x, y) => x.asof < y.asof ? -1 : x.asof > y.asof ? 1 : 0)) {
+    const back = (c.bal && c.bal.back) || 0, i = cut(c, back);
+    line.splice(i, 0, { check: c, day: dayOf(c, back) });
+    if (i < b) b = i;
+  }
+  const lead = line.slice(0, b);
+  if (fresh.length && !lead.length) for (const x of kept) if (x.t.noEffect === 'open' && !x.t.lump) delete x.t.noEffect;   // 처음 넣은 수량보다 앞서 파일의 거래가 들어오므로, '이미 들어 있음'이 아니라 그대로 센다
+  // 가지고 있던 주식을 '매수'로 한꺼번에 넣어 둔 첫 기록: 장이 쉰 날이거나 그날 시세와 동떨어져 있다
+  const lump = x => { if (!x || x.t.type !== 'buy' || old.opening.qty > 0) return false; const day = sessionDay(x.e, x.t), close = closeAt(job.hist, k, cal.back(day, 0)); return cal.back(day, 0) !== day || (close > 0 && Math.abs(x.t.price / close - 1) > 0.12); };
+  // 그보다 앞의 거래가 파일로 들어오면 그 수량에 이미 들어 있으므로 다시 더하지 않는다
+  const front = kept.find(x => x.src === (chain[0] || {}).t), ahead = !!front && !lead.length && line.indexOf(front) > line.findIndex(x => !x.t), packed = ahead && lump(chain[0]);
+  if (packed) Object.assign(front.t, { noEffect: 'open', lump: true });   // lump = 한꺼번에 넣어 둔 것이라는 표시. 다음에 또 파일을 넣을 때도 세지 않는다
+
+  // 수량의 드나듦: flow[i] = 다시 계산하는 곳부터 line[i] 직전까지 늘어난 수량
+  const idle = (x, i) => !x.t || !x.t.noEffect || x.t.noEffect === 'base' ? false : x.t.noEffect !== 'adjust' || line.slice(0, i).some(y => y.pin && (y.e.id === x.t.inAdj || y.e.date >= x.e.date));
+  const flow = [];
+  let sum = 0;
+  line.forEach((x, i) => { flow[i] = sum; if (i >= b && !x.check && !x.pin && !x.set && !idle(x, i)) sum = cleanQty(sum + (x.t ? (x.t.type === 'buy' ? x.t.qty : -x.t.qty) : x.qty)); });
+  flow[line.length] = sum;
+  const pinAt = line.findIndex((x, i) => i >= b && (x.pin || x.set)), stop = pinAt < 0 ? line.length : pinAt;
+  let low = 0, tail = -1;   // 하루가 끝났을 때 수량이 0보다 작아지면 그 시작 수량은 아니다 (파일이 끝난 뒤의 앱 기록은 틀렸을 수 있어 보지 않는다)
+  line.forEach((x, i) => { if (x.run || x.move) tail = i; });
+  for (let i = b; i < Math.min(stop, tail < 0 ? stop : tail + 1); i++) if (i + 1 === stop || line[i + 1].day !== line[i].day) low = Math.min(low, flow[i + 1]);
+  const can = q => q > -QTY_EPS && q + low > -QTY_EPS, startFrom = (qty, i) => cleanQty(qty - flow[i]);
+
+  // 파일 앞의 기록은 있던 대로 이어 온다
+  const c = startAt(old.opening), basis = new Map();
+  for (const x of lead) { if (x.gap && Math.abs(c.s.qty - x.gap.from.qty) < QTY_EPS) setPos(c, applyGap(c.s, x.gap)); stepTrade(c, x.t, x.e, basis); }
+  const before = { ...c.s };
+
+  // 시작 수량의 근거: 사람이 '이때 몇 주'라고 넣어 둔 것들. 그때와 가까운 거래는 앞인지 뒤인지 모르므로 모두 후보로 본다
+  const span = x => [placeOf(x.day, k.cls, 'start'), placeOf(x.day, k.cls, 'end')], says = [], range = (i, j) => Array.from({ length: Math.max(1, j - i + 1) }, (_, n) => Math.min(i + n, stop));
+  const cuts = (lo, hi) => { let i = b, j; while (i < stop && span(line[i])[1] <= lo) i++; for (j = i; j < stop && span(line[j])[0] + 1000 < hi; j++); return range(i, j); };   // (하루의 맨 앞에 둔 기록은 같은 때에 여럿이면 1씩 밀려 있다)
+  // w = 무게. 1보다 작은 것은 다른 근거가 똑같이 갈릴 때만 쓴다. 사이에 앱에서 손으로 적은 거래가 끼어 있으면 그 기록이 틀렸을 수 있어 가볍게 본다
+  // 수량이 한 번 0이 되면 그 뒤의 평단은 파일만으로 정해진다 → 적어 둔 평단까지 같으면 그 시작 수량이 맞고, 다르면 아닐 것이다
+  const avgAt = (q, i) => {
+    let qty = q, avg = 0, known = q <= QTY_EPS;
+    for (let n = b; n < i; n++) { const x = line[n], r = x.run || (x.t && !x.pin && !idle(x, n) && { kind: x.t.type, qty: x.t.qty, price: x.t.price }); if (x.move) known = false; if (!r) { if (x.move) qty += x.qty; continue; } if (r.kind === 'buy') { avg = (avg * qty + r.price * r.qty) / (qty + r.qty); qty += r.qty; } else qty -= r.qty; if (qty <= QTY_EPS) { qty = 0; avg = 0; known = true; } }
+    return known && qty > 0 ? avg : 0;
+  };
+  const say = (how, st, at, day, w = line.slice(b, Math.max(...at)).some((x, n) => x.t && !idle(x, b + n)) ? 0.6 : 1) => {
+    const starts = [...new Set(at.map(i => startFrom(st.qty, i)))].filter(can), plus = new Map();
+    for (const i of at) { const q = startFrom(st.qty, i), avg = can(q) && st.avg > 0 && st.qty > 0 ? avgAt(q, i) : 0; if (avg) plus.set(q, Math.max(plus.get(q) ?? -9, Math.abs(avg / st.avg - 1) < AVG_GAP ? 1 : -0.4)); }
+    says.push({ how, st, at, day, w, starts, plus });
+  };
+  // 파일이 끝난 뒤에도 장이 열렸는지 (결제일로 조회한 파일에는 마지막 이틀의 거래가 없다). 그 뒤에 적힌 수량은 그사이의 거래 때문에 다를 수 있어, 시작 수량의 근거로는 약하다
+  const late = day => k.file.length > 0 && cal.back(day, 0) > k.g.ranges[k.g.ranges.length - 1][1];
+  const card = holdingsOf(k.key)[0] || {}, born = Number(String(card.id).slice(0, 13)), first = chain[0], firstDay = first && (first.t.type === 'adjust' ? first.e.date : sessionDay(first.e, first.t));
+  // 앱 기록 x 직전의 수량은 그 기록과 짝지은 파일 거래의 직전 수량으로 본다. 그사이의 다른 거래까지 담긴 수량일 수도 있다(rest)
+  const beside = (x, at) => { const f = k.pairs.get(x.t), i = f ? line.findIndex(y => y.run && y.day === f.day && y.run.kind === f.side) : -1; return at.includes(i) ? [i] : at; };
+  const head = chain[lead.length], redone = head && movedBy(old.gaps.get(head.t)) && old.gaps.get(head.t).to.qty > 0;   // 바로 뒤에서 직접 고쳤으면 그 전의 수량은 틀렸던 것이다
+  if (lead.length) say('app', before, [b], line[b] && line[b].day, ...(redone ? [0.5] : []));
+  else if (first ? old.opening.qty > 0 : cur.qty > 0) {
+    // 종목 추가로 넣은 수량: 넣은 때를 알면 그때의 수량이고, 모르거나 그보다 앞에 파일로 넣은 거래가 있으면 첫 기록 직전의 수량이다
+    const made = !typed || !typed.known ? null : born > 1e12 && localDay(new Date(born)) === typed.date ? [born, born] : [Date.parse(typed.date + 'T00:00:00+09:00'), Date.parse(typed.date + 'T24:00:00+09:00')];
+    if (made && (!first || made[0] < naturalAt(first))) {
+      const st = first ? old.opening : cur, exact = cuts(...made);
+      say('typed', st, exact, typed.date);
+      // 넣은 뒤 첫 기록 전에 예전 버전에서 기록 없이 고쳤을 수도 있다: 그사이의 파일 거래까지 담긴 수량일 수 있어 함께 본다
+      const rest = (first ? cuts(made[0], naturalAt(first)) : range(exact[0], stop)).filter(i => !exact.includes(i));
+      if (rest.length) say('later', st, rest, typed.date, 0.65);
+    } else if (!first) say('typed', cur, [stop], '');
+    else {
+      let i = b;
+      while (i < stop && line[i].day < firstDay) i++;
+      const same = line.findIndex((x, j) => j >= i && j < stop && x.day === firstDay && x.run && x.run.kind === first.t.type);
+      say('typed', old.opening, first.e.file || same < 0 ? [i] : range(i, same), firstDay);
+    }
+  }
+  chain.forEach((x, i) => {
+    if (lead.some(y => y.src === x.t)) return;
+    const g = old.gaps.get(x.t), at = naturalAt(x);
+    if (movedBy(g) && g.to.qty > 0 && k.drop.has(x.t)) {
+      const st = { ...g.to, ...(nearNum(g.from.avg, g.to.avg) && { avg: 0 }) }, all = cuts(i ? naturalAt(chain[i - 1]) : at, at), one = beside(x, all), rest = all.filter(n => !one.includes(n));   // 수량만 고친 것이면 평단은 그때의 것이 아니다
+      say('edit', st, one, localDay(new Date(at)));
+      if (rest.length) say('edit', st, rest, localDay(new Date(at)), 0.6);
+    }
+    // 지난번 파일의 입고·분할로 만든 기록: 이번 파일에도 그 줄이 있으면 그 줄 직전의 수량이다
+    const moved = x.t.move === undefined || !k.drop.has(x.t) ? -1 : line.findIndex(y => y.move && y.day === x.e.date);
+    if (moved >= 0) { if (moved <= stop) say('pin', snapOf(x.t), [moved], x.e.date); return; }
+    if (x.t.type === 'adjust' && k.drop.has(x.t)) say(x.t.firm ? 'firm' : 'pin', { qty: x.t.qty, avg: x.t.price, fx: x.t.avgFx || 0, edited: !nearNum(x.t.price, x.t.prevAvg) }, cuts(at, at), x.e.date);
+    // 파일에 없는 첫 매수: 가지고 있던 주식을 '매수'로 한꺼번에 넣어 둔 것일 수 있다
+    if (!i && x.t.type === 'buy' && !(old.opening.qty > 0) && k.lost.has(x.t)) say('typed', { qty: x.t.qty, avg: x.t.price, fx: x.t.avgFx || 0 }, cuts(at, at), x.e.date, lump(x) ? 1 : 0.6);
+    if (!i && packed) say('typed', { qty: x.t.qty, avg: x.t.price, fx: x.t.avgFx || 0 }, [line.indexOf(front)], x.e.date);
+  });
+  // 가진 것보다 많이 판 것으로 적혀 0주에서 멈춘 매도: 앱에서는 그때 다 판 것이다
+  for (const l of old.lacks) if (l.need > QTY_EPS && changed && !k.fixed.has(l.t) && !k.lost.has(l.t) && !lead.some(y => y.src === l.t)) { const day = sessionDay(chain.find(x => x.t === l.t).e, l.t), at = line.findIndex((x, i) => i >= b && x.day > day); say('short', { ...ZERO_POS }, [Math.min(at < 0 ? line.length : at, stop)], day, ...(late(day) ? [0.45] : [])); }
+  if (movedBy(old.endGap) && changed && !line.some(x => x.set === old.endGap)) say('edit', cur, cuts(chain.length ? naturalAt(chain[chain.length - 1]) : 0, Date.now()), '');
+  if (pinAt >= 0) say('pin', { qty: line[pinAt].set ? line[pinAt].set.to.qty : line[pinAt].t.qty, avg: 0, fx: 0 }, [pinAt], line[pinAt].day, ...(late(line[pinAt].day) ? [0.45] : []));
+  line.forEach((x, i) => { if (x.hint !== undefined && i >= b && i <= stop) say('left', { qty: x.hint, avg: 0, fx: 0 }, [i], x.day); });
+  if (first && !lead.length && !(old.opening.qty > 0)) say('none', { ...ZERO_POS }, [b], '', 0.5);   // 앱의 기록은 0주에서 시작했다
+  if (pinAt < 0) say('now', cur, [line.length], '', 0.3);
+  const wantAt = line.findIndex((x, i) => i >= b && i < stop && x.want !== undefined), votes = new Map();
+  if (wantAt >= 0) votes.set(startFrom(line[wantAt].want, wantAt), 1000);   // 파일의 잔고수량 칸이 가장 확실하다
+  const once = new Set();   // 모자란 매도가 여럿이어도 빠진 매수 하나 때문일 수 있으므로, 같은 값은 한 번만 센다
+  says.forEach((s, n) => s.starts.forEach(q => { if (s.how === 'short' && once.size === once.add(q).size) return; votes.set(q, (votes.get(q) || 0) + (s.how === 'firm' ? 100 + n : Math.max(0.1, s.w + (s.w === 1 && n / 100) + (s.plus.get(q) || 0)))); }));
+  // 잔고 파일의 수량이 back일 앞까지의 거래로 맞아떨어지는지
+  const fits = (check, back) => {
+    const i = Math.max(b, cut(check, back));
+    for (let j = i - 1; j >= b; j--) if (line[j].pin || line[j].set) return Math.abs((line[j].set ? line[j].set.to.qty : line[j].t.qty) + flow[i] - flow[j] - check.qty) < QTY_EPS;   // 그 앞에 직접 맞춘 수량이 있으면 거기서부터
+    return [...votes].some(([q, v]) => v > 0.4 && Math.abs(q + flow[i] - check.qty) < QTY_EPS);
+  };
+  return { cur, chain, old, typed, line, b, lead, idle, late, ahead, flow, pinAt, stop, low, can, startFrom, c, basis, before, says, votes, wantAt, changed, fits };
+}
+// 시작 수량과 평단을 정하고, 처음부터 다시 이어 계산해 새 기록에 적는다
+function rebuild(k, ctx, x0) {
+  const { job, res, plan, rank } = ctx, { answers } = job, us = k.market === 'US', cal = job.cal[k.cls === 'US' ? 'US' : 'KR'], { cur, chain, old, typed, line, b, lead, idle, flow, pinAt, stop, low, can, startFrom, basis, before, says, votes, wantAt, changed } = x0;
+  const rate = r => us ? r.appFx || ctx.fxOn(r.day) || r.fx || usdkrw : 0;
+  let { c } = x0;
+
+  // 믿을 만한 순서: 파일의 잔고수량 칸 → 잔고 파일(직접 확인한 수량) → 사람이 넣어 둔 것들이 가장 많이 가리키는 값
+  const [best, rival] = [...votes].filter(v => v[1] > 0.4).sort((x, y) => y[1] - x[1]), close = best && rival && rival[1] >= best[1] * 0.7 ? rival[0] : null, checkAt = line.findIndex((x, i) => i >= b && x.check), asked = checkAt >= 0 && checkAt <= stop ? startFrom(line[checkAt].check.qty, checkAt) : -1;
+  let start = best ? best[0] : Math.max(0, cleanQty(-low)), sure = '';
+  if (wantAt >= 0) sure = 'file';
+  else if (checkAt >= 0) {
+    sure = 'balance';
+    // 파일 뒤의 거래가 앱에도 없어서 다른 것일 수 있으면, 근거가 있는 시작 수량은 그대로 두고 끝에서 맞춘다
+    if (asked >= 0 && can(asked) && !(best && best[1] >= 0.5 && !(votes.get(asked) >= 0.5) && x0.late(line[checkAt].day))) start = asked;
+  }
+  if (start < 0) start = 0;
+  // 시작 수량이 q일 때의 끝 수량. 앱의 계산기로 센다 (가진 것보다 많이 팔면 0에서 멈추고, 모자란 만큼을 뒤의 매수가 메우는 것까지 실제 계산과 같다)
+  const endQty = q => {
+    const n = startAt({ qty: q, avg: 1, fx: 1 });
+    for (const x of line.slice(b)) {
+      if (x.t) stepTrade(n, x.t, x.e);
+      else if (x.run) stepTrade(n, { type: x.run.kind, qty: x.run.qty, price: 1 }, { id: '', date: x.day });
+      else if (x.move) stepTrade(n, { type: 'adjust', qty: Math.max(0, cleanQty(n.s.qty + x.qty)), price: 1 }, { id: '', date: x.day });
+    }
+    return n.s.qty;
+  }, told = k.checks.find(x => x.typed);
+  if (told) res.asks.push({ k, now: cur.qty, value: told.qty, avg: told.avg, answered: true, options: [] });
+  else if (changed && !sure && pinAt < 0) {
+    // 처음 넣은 수량과 지금 수량이 파일의 거래로 이어지면 묻지 않는다
+    const agree = how => says.some(s => s.how === how && s.starts.includes(start)), off = agree('firm') ? [] : says.filter(s => (s.w === 1 || (s.how === 'later' && !(agree('typed') && agree('now')))) && !s.starts.includes(start));
+    const clash = says.some(s => ['pin', 'firm', 'short'].includes(s.how) && s.w < 1 && !s.starts.includes(start));   // 파일이 끝난 뒤에 직접 맞춘 수량이나, 다 판 것으로 적힌 때와 이어지지 않는다
+    if (off.length || close !== null || ((k.gone || k.guess || x0.ahead || clash) && Math.abs(endQty(start) - cur.qty) > QTY_EPS) || k.guess || (start > 0 && !says.some(s => s.w === 1 && s.starts.includes(start)))) {
+      // 파일이 담은 기간에 산 기록이 파일에 없는 종목: 수량이 지금과 같아도, 정말 가지고 있는지 묻는다 (계좌나 종목을 잘못 적은 기록일 수 있다)
+      const must = k.gone > 0 && !k.file.length && start > 0 && !says.some(s => s.w === 1 && s.starts.includes(start));
+      const list = [{ qty: endQty(start), how: 'file' }, { qty: cur.qty, how: 'now' }, ...(must ? [{ qty: 0, how: 'none' }] : []), ...(close !== null ? [{ qty: endQty(close), how: 'rival' }] : []), ...off.flatMap(s => s.starts.map(q => ({ qty: endQty(q), how: s.how, day: s.day })))];
+      res.asks.push({ k, now: cur.qty, value: endQty(start), must, why: off.length ? 'differ' : k.guess ? 'twice' : k.gone ? 'gone' : 'start', options: list.filter((x, i) => list.findIndex(y => Math.abs(y.qty - x.qty) < QTY_EPS) === i) });
+    }
+  }
+
+  // 시작 평단: 그 뒤의 거래로 평단이 어떻게 바뀌는지는 정해져 있으므로, 아는 때의 평단에서 거꾸로 푼다
+  const solve = (i, s) => {
+    let q = start, a = 1, p = 0, w = 0;   // 평단 = a×시작 평단 + p, 평단×환율 = a×(시작 평단×시작 환율) + w
+    if (!(q > 0) || !(s.avg > 0)) return null;
+    const buy = (qty, price, fx) => { const m = q + qty; a = a * q / m; p = (p * q + price * qty) / m; w = (w * q + price * (fx || 1) * qty) / m; q = m; };
+    line.slice(b, i).forEach((x, n) => {
+      if (x.check || x.pin || x.set || idle(x, b + n)) return;
+      if (x.t) x.t.type === 'buy' ? buy(x.t.qty, x.t.price, x.t.avgFx) : q -= x.t.qty;
+      else if (x.run) x.run.kind === 'buy' ? buy(x.run.qty, x.run.price, rate(x.run)) : q -= x.run.qty;
+      else if (q + x.qty > QTY_EPS) { if (x.move.every(m => m.kind !== 'out')) { const f = q / (q + x.qty); a *= f; p *= f; w *= f; } q += x.qty; } else q = 0;
+      if (q <= QTY_EPS) { q = 0; a = 0; p = 0; w = 0; }
+    });
+    const avg = (s.avg - p) / a, won = (s.avg * (s.fx || 0) - w) / a, fx = won / avg;
+    return a > 0.1 && avg > 0 ? { avg, fx: s.fx && fx > 700 && fx < 2500 ? fx : 0 } : null;
+  };
+  const firstDay = line[b] ? line[b].day : job.today, ref = closeAt(job.hist, k, cal.before(firstDay)) || (line.find(x => x.run && x.run.price > 0) || { run: {} }).run.price || 0;
+  const okAvg = v => v > 0 && (!ref || (v > ref / 12 && v < ref * 12));
+  let open = { qty: start, avg: 0, fx: 0 }, from = '';
+  if (start > 0) {
+    // 잔고 파일 → 증권사를 보고 고친 평단 → 앱에 이어져 온 평단 → 수량은 안 맞지만 그나마 아는 평단
+    const at = s => s.at.find(i => startFrom(s.st.qty, i) === start) ?? s.at[0], rankOf = s => !s.starts.includes(start) ? 3 : s.how === 'firm' ? 0 : s.how === 'pin' && s.st.edited ? 1 : 2;
+    const tries = [...line.flatMap((x, i) => x.check && i >= b && i <= stop && startFrom(x.check.qty, i) === start ? [{ i, st: x.check, how: 'balance' }] : []), ...says.map((s, n) => [rankOf(s), n, s]).sort((x, y) => x[0] - y[0] || x[1] - y[1]).map(([, , s]) => ({ i: at(s), st: s.st, how: s.how }))];
+    for (const f of tries) {
+      const s = !open.avg || (us && !open.fx) ? solve(f.i, f.st) : null;
+      if (!s || !okAvg(s.avg)) continue;
+      if (!open.avg) { open.avg = s.avg; from = f.how; }
+      if (!open.fx) open.fx = s.fx;   // 잔고 파일에 환율이 없으면 환율은 그다음 근거에서
+    }
+    const told = job.answers.avg.get(k.key);
+    if (told && told.avg > 0) { open.avg = told.avg; if (told.fx > 0) open.fx = told.fx; from = 'answer'; }
+    if (!open.avg) { open.avg = ref || cur.avg || 0; from = 'guess'; }
+    if (from === 'guess' || from === 'answer') res.noAvg.push({ k, qty: start, day: firstDay, value: open.avg, answer: from === 'answer' });
+    if (us && !open.fx) open.fx = (says.find(s => s.st.fx > 0) || { st: {} }).st.fx || ctx.fxOn(cal.before(firstDay)) || usdkrw;
+  }
+
+  // 하루 안의 순서를 모르는 표에서 가진 것보다 많이 판 것처럼 되면 그날 산 것을 먼저 센다
+  for (let i = b; i < line.length; i++) {
+    if (!line[i].run) continue;
+    let j = i, have = start + flow[i], short = false;
+    while (j < line.length && line[j].run && line[j].day === line[i].day && (j === i || line[j].want === undefined)) { have += line[j++].qty; if (have < -QTY_EPS) short = true; }
+    if (short && have > -QTY_EPS) { const { want } = line[i]; line.splice(i, j - i, ...line.slice(i, j).sort((x, y) => (x.run.kind === 'sell') - (y.run.kind === 'sell')).map((x, n) => ({ ...x, want: n ? undefined : want }))); }
+    i = j - 1;
+  }
+
+  // 이어 붙인다
+  const fits = g => g && Math.abs(c.s.qty - g.from.qty) < QTY_EPS, out = [], put = (t, e, more) => { takeSnap(t, c.s); stepTrade(c, t, e, basis); out.push({ ...more, t, e }); };
+  const fix = (state, day, when, why, more) => { const t = { ...adjustTrade(k, state), ...more }, e = why.id ? ctx.handEntry(k, why, day, when) : ctx.fixEntry(k, day, when, why); rank.set(t, e.trades.length); e.trades.push(t); put(t, e, { isNew: true }); };
+  const note = (how, now, day, more) => res.checks.push({ k, how, was: { ...c.s }, now, day, ...more });
+  if (!lead.length) c = startAt(changed ? open : old.opening);
+  else if (changed && (Math.abs(before.qty - open.qty) > QTY_EPS || (open.qty > 0 && from !== 'app' && Math.abs(before.avg / open.avg - 1) > AVG_GAP))) { note('start', { ...open }, firstDay); fix(open, firstDay, 'start', '파일의 시작 수량', (sure === 'file' || start === asked) && { firm: true }); }
+  // 기준점은 기록 없이 고친 수량까지 덮어 두고 있었다. 풀어도 이어지도록 그 자리의 수량을 기록으로 남긴다
+  const bare = (day, when, list) => { const r = ctx.freed && !ctx.freed.had.has(k.key) && recordedOf(k.key, list); if (r && Math.abs(r.s.qty - c.s.qty) > QTY_EPS) fix({ ...c.s }, day, when, '기준점 해제'); };
+  if (changed && lead.length && !out.length) bare(firstDay, 'start', lead);
+  // 그날의 거래 앞(from)이나 뒤(to)에서 수량이 고쳐 둔 때와 같으면 그 자리에 다시 넣는다
+  const hands = k.hand.map(a => { const find = f => { const i = line.findIndex((x, n) => n >= b && f(x)); return i < 0 ? line.length : i; }; return { a, from: find(x => x.day >= a.e.date), to: find(x => x.day > a.e.date), late: naturalAt(a) >= placeOf(a.e.date, k.cls) }; });
+  const redo = i => {
+    for (const h of hands) if (!h.done && (h.from === i || h.to === i)) {
+      const { t, e } = h.a, same = q => Math.abs(q - t.qty) < QTY_EPS, far = (x, y) => x > 0 && !(Math.abs(x / y - 1) < 0.0005);
+      if (!same(c.s.qty) || !(t.qty > 0) || (i === h.from && h.to > i && h.late && same(c.s.qty + flow[h.to] - flow[i]))) continue;
+      const px = !nearNum(t.price, t.prevAvg) && far(t.price, c.s.avg), fx = us && !nearNum(t.avgFx || 0, t.prevAvgFx || 0) && far(t.avgFx, c.s.fx), on = (px || fx) && !(answers.hand && answers.hand.has(h.a.id));
+      h.done = { k, e, id: h.a.id, day: e.date, px, fx, on, pick: px || fx, was: { ...c.s }, now: { qty: t.qty, avg: t.price, fx: t.avgFx || 0 } };
+      if (on || e.desc) fix({ qty: t.qty, avg: on && px ? t.price : c.s.avg, fx: on && fx ? t.avgFx : c.s.fx }, e.date, i === h.from && h.to > i ? 'start' : 'end', e);
+    }
+  };
+  for (let i = b; i < line.length; i++) {
+    redo(i);
+    const x = line[i];
+    if (x.want !== undefined && Math.abs(c.s.qty - x.want) > QTY_EPS) {
+      note('hole', { ...c.s, qty: x.want }, x.day);
+      fix({ qty: x.want, avg: c.s.avg || open.avg || ref, fx: c.s.fx || open.fx || (us ? ctx.fxOn(x.day) : 0) }, x.day, 'start', '파일의 잔고수량', { firm: true });
+    }
+    if (x.set) {
+      const { from: g, to } = x.set, keep = c.s.avg > 0 && nearNum(g.avg, to.avg);
+      if (to.qty > 0 || c.s.qty > 0) fix({ qty: to.qty, avg: keep ? c.s.avg : to.avg, fx: keep || nearNum(g.fx, to.fx) ? c.s.fx || to.fx : to.fx }, x.day, x.end ? 'end' : 'start', '앱에서 직접 고친 수량');
+    } else if (x.t) {
+      if (!changed && fits(x.gap)) setPos(c, applyGap(c.s, x.gap));
+      if (x.pin && Math.abs(c.s.qty - x.t.qty) < QTY_EPS && c.s.avg > 0) {   // 고치지 않은 평단과 환율은 계산한 것을 잇는다
+        const same = nearNum(x.t.avgFx || 0, x.t.prevAvgFx || 0);
+        if (nearNum(x.t.price, x.t.prevAvg)) x.t.price = c.s.avg;
+        if (same) x.t.avgFx = c.s.fx || 0;
+      }
+      put(x.t, x.e, x);
+    } else if (x.run) {
+      const r = x.run, e = ctx.fileEntry(k.g, x.day), t = { ticker: k.ticker, market: k.market, name: k.name, acct: k.acct, type: r.kind, qty: r.qty, price: trim(r.price), avgFx: rate(r), realized: 0, ...(r.fee && { fee: trim(r.fee) }), ...(r.tax && { tax: trim(r.tax) }), ...(us && { eve: false }) };
+      rank.set(t, r.rank);
+      e.trades.push(t);
+      put(t, e, { isNew: true });
+    } else if (x.move) {
+      const qty = Math.max(0, cleanQty(c.s.qty + x.qty)), priced = x.move.find(r => r.price > 0), gone = x.move.every(r => r.kind === 'out'), split = x.move.every(r => r.kind === 'corp'), close = closeAt(job.hist, k, x.day) || ref;
+      const add = split || !(x.qty > 0) ? 0 : x.qty * (priced ? priced.price : c.s.avg || close), fx = c.s.fx || (us ? ctx.fxOn(x.day) || usdkrw : 0);
+      const state = !qty ? { ...ZERO_POS } : gone ? { ...c.s, qty } : { qty, avg: (c.s.avg * c.s.qty + add) / qty || close, fx };
+      note('move', state, x.day, { word: x.move[0].word, guess: !gone && !priced && !(split && c.s.qty > 0) });
+      fix(state, x.day, i && line[i - 1].day === x.day && !line[i - 1].check ? 'end' : 'start', x.move[0].word || '입출고', { move: x.qty });
+    } else {
+      const { qty, avg, fx } = x.check, same = Math.abs(c.s.qty - qty) < QTY_EPS;
+      // 늘어난 만큼은 요즘 산 것이므로 그 몫의 환율은 그날의 환율로 섞는다
+      const today = us ? ctx.fxOn(x.day) || usdkrw : 0, had = c.s.avg * c.s.qty, extra = avg * qty - had, mixed = c.s.fx && qty > c.s.qty && extra > 0 ? (had * c.s.fx + extra * today) / (avg * qty) : c.s.fx;
+      const state = { qty, avg: avg || c.s.avg, fx: fx || mixed || today }, more = { typed: x.check.typed, seen: k.file.length > 0 || chain.length > 0 };
+      if (same && !(qty > 0 && avg > 0 && Math.abs(c.s.avg / avg - 1) > AVG_GAP)) { note('ok', { ...c.s }, x.day, more); continue; }
+      note(same ? 'avg' : 'balance', state, x.day, more);
+      fix(state, x.day, 'end', x.check.typed ? '증권사 앱에서 확인한 수량' : '증권사 잔고 파일', { firm: true });
+    }
+  }
+  redo(line.length);
+  for (const h of hands) res.hand.push(h.done || { k, e: h.a.e, id: h.a.id, day: h.a.e.date, now: { qty: h.a.t.qty, avg: h.a.t.price, fx: h.a.t.avgFx || 0 }, odd: true });
+  if (!changed && !k.checks.some(x => x.asof >= job.today) && fits(old.endGap)) setPos(c, applyGap(c.s, old.endGap));
+  bare(job.today, 'end', [...lead, ...out]);
+  const need = total(c.lacks, l => l.need);
+  if (need > QTY_EPS) { plan.short.add(k.key); res.warns.push({ k, how: 'short', need: cleanQty(need) }); }
+
+  seat([...lead, ...out], rank);
+  // 실현손익: 파일의 매도는 새로 계산하고, 남겨 둔 앱 기록의 매도는 매입 원가가 달라진 것만
+  for (const x of out) if (x.t.type === 'sell') {
+    const now = basis.get(x.t), was = x.src && old.basis.get(x.src);
+    if (x.isNew || !(was && nearNum(was.avg, now.avg) && nearNum(was.fx, now.fx))) { x.t.realized = realizedOf(now, x.t); setCost(x.t, now); }
+  }
+  const first = yearHistory.length ? yearHistory[0].year : openYear();
+  const booked = (e, t) => t.type === 'sell' && yearOf(tradeDay(e, t)) >= first;
+  for (const { e, t } of [...lead, ...out]) if (booked(e, t) && t.realized) tally(plan, k.acct, tradeDay(e, t), t.realized);
+  // (확정한 금액에 이미 들어 있다고 표시해 둔 매도도 파일의 매도로 바뀌므로 그 몫을 뺀다)
+  for (const { e, t } of chain) if (booked(e, t)) { const won = t.realized || (t.noPnl && k.drop.has(t) ? realizedOf(old.basis.get(t), { ...t, noPnl: false }) : 0); if (won) tally(plan, k.acct, tradeDay(e, t), -won); }
+  Object.assign(k, { before: cur, after: c.s, open, avgFrom: from, sure, says });
+  plan.positions.push({ key: k.key, acct: k.acct, ticker: k.ticker, market: k.market, name: k.name, before: cur, after: c.s, typed, anchor: null, effectChanged: true });
+}
+// 계산 순서(기록 id, 거래마다 seq)를 이어 붙인 순서와 맞춘다. 파일의 거래와 '수량 맞춤'은 제자리에 두고, 순서가 어긋난 앱 기록에만 seq를 붙인다
+function seat(all, rank) {
+  const firm = x => x.isNew || x.pin;
+  let last = 0;
+  all.forEach((x, i) => {
+    const prev = all[i - 1], n = naturalAt(x), next = firm(x) ? null : all.slice(i + 1).find(firm), cap = next ? naturalAt(next) : Infinity;
+    if (prev && prev.e === x.e && !prev.t.seq && !x.t.seq) return;   // 한 기록 안에서는 적힌 순서
+    if (n > last && n < cap) { last = n; return; }
+    if (x.t.market === 'US' && x.t.type !== 'adjust' && x.t.eve === undefined) x.t.eve = onEve(x.e, x.t);   // 저장한 때로 짐작하던 장의 날짜가 바뀌지 않게
+    const near = cap - 1000 + i % 900;
+    last = n >= cap && near > last ? near : last + 1;
+    x.t.seq = String(last);
+  });
+  // 한 기록에 든 같은 종목의 거래가 계산한 순서대로 적히게
+  for (const list of groupBy(all.filter(x => x.isNew && rank.has(x.t)), x => x.e).values()) { const r = list.map(x => rank.get(x.t)).sort((a, b) => a - b); list.forEach((x, i) => rank.set(x.t, r[i])); }
+}
+
+// 금년(또는 정산한 해)의 실현손익: 손으로 넣어 둔 금액이 기록의 합계와 다르면 어느 쪽으로 할지 고르게 한다
+function chooseRealized(res, job) {
+  const { plan } = res, { answers } = job, open = openYear(), first = yearHistory.length ? yearHistory[0].year : open, bookYear = day => { const Y = bookOf(day); return Y ? Y.year : open; };
+  const sums = log => { const m = new Map(); for (const e of log) for (const t of (e.trades || [])) if (t.type === 'sell' && t.realized && yearOf(tradeDay(e, t)) >= first) { const id = (t.acct || '') + '|' + bookYear(tradeDay(e, t)); m.set(id, (m.get(id) || 0) + t.realized); } return m; };
+  const was = sums(journalLog), now = sums(plan.log), books = new Set([...Object.keys(plan.realized).map(a => a + '|' + open), ...Object.entries(plan.closed).flatMap(([y, s]) => Object.keys(s).map(a => a + '|' + y))]);
+  for (const g of res.groups) for (const x of g.events) if (x.kind === 'sell' && yearOf(x.day) >= first) books.add(g.acct + '|' + bookYear(x.day));
+  for (const id of books) {
+    const cut = id.lastIndexOf('|'), acct = id.slice(0, cut), year = +id.slice(cut + 1), Y = yearHistory.find(y => y.year === year);
+    if (Y && Y.skipped) continue;
+    const held = Y ? ((Y.accts || []).find(a => a.name === acct) || {}).realized || 0 : (yearAccounts.find(a => (a.name || '') === acct) || {}).realized || 0;
+    const box = Y ? plan.closed[year] || (plan.closed[year] = {}) : plan.realized, diff = Math.round(box[acct] || 0), sum = Math.round(now.get(id) || 0);
+    // 파일이 이 계좌의 그해 거래를 처음부터 끝까지 담았는지 (한 해의 일부만 담았으면, 직접 적어 둔 금액에는 바뀐 만큼만 더한다)
+    const mine = res.groups.filter(g => g.acct === acct && g.ranges.length), kinds = new Set([...pf, ...journalLog.flatMap(e => e.trades || [])].filter(s => (s.acct || '') === acct && s.ticker).map(clsOf));
+    const whole = mine.length > 0 && mine.every(g => g.ranges[0][0] <= `${year}-01-10` && g.ranges[g.ranges.length - 1][1] >= (Y ? `${year}-12-20` : addDay(job.today, -12)) && !g.only && g.sides.size > 1) && [...kinds].every(c => mine.some(g => g.cls === c));
+    const typed = Math.abs(held - Math.round(was.get(id) || 0)) > 1, pick = answers.real.get(id) || (!typed || whole ? 'file' : 'diff');
+    const to = pick === 'file' ? sum : pick === 'keep' ? held : held + diff;
+    if (to !== held) box[acct] = to - held; else delete box[acct];
+    res.real.push({ id, acct, year, settled: !!Y, was: held, sum, diff, typed, whole, pick, to });
+  }
+}
+
+// ── 5. 종목 찾기 ──
+// 코드가 적힌 줄은 그대로 쓰고, 이름만 적힌 줄은 전에 찾아 둔 것 → 앱에 있는 이름 → 네이버 검색 → AI → 직접 고르기 순서로 찾는다
+const nameId = x => x.isin || 'n:' + normName(x.name);
+const hasStock = x => !!(x.code || x.isin || x.name);
+// 앱의 보유 종목과 기록에 있는 이름들. 같은 이름의 종목이 둘이면(GOOG, GOOGL) 이름으로는 정하지 않는다
+function appNames() {
+  const out = new Map();
+  for (const s of [...journalLog.flatMap(e => e.trades || []), ...pf]) {
+    if (!s.ticker || nameOnly(s)) continue;
+    const id = 'n:' + normName(s.name), me = { ticker: canonTicker(s.ticker, s.market), market: s.market, name: s.name || s.ticker }, had = out.get(id);
+    out.set(id, had !== undefined && (!had || had.ticker !== me.ticker || had.market !== me.market) ? null : me);
+  }
+  return out;
+}
+const fitsMoney = (x, s) => !x.cur || (x.cur === 'USD') === (s.market === 'US');
+// → { ticker, market, name } 또는 null. names = 이름(또는 국제번호) → 종목
+function stockFor(x, names) {
+  if (x.market === 'X') return null;
+  if (x.code) return { ticker: x.market === 'GOLD' ? 'GOLD' : canonTicker(x.code, x.market), market: x.market, name: x.market === 'GOLD' ? '금현물(XAU)' : x.name || x.code };
+  const hit = names.get(nameId(x)) || names.get('n:' + normName(x.name));
+  return hit && fitsMoney(x, hit) ? hit : null;
+}
+
+// ── 6. 파일 → 계좌·시장별 조각 ──
+// 국내와 해외, 금현물은 장이 열리는 날과 시각이 달라 따로 맞춘다. 표에 계좌 칸이 있고 여러 계좌가 섞여 있으면 계좌마다 나눈다
+const acctNoIn = text => (String(text).match(/계좌(?:번호|명)?\s*[:：)]?\s*([\d*xX][\d*xX\- ]{4,18}[\d*xX])/) || [])[1] || '';
+function partsOf(t, file, names) {
+  const cap = captionOf(t.lay.before, file), col = colsOf(t.roles, 'acct')[0], shown = acctNoIn(t.lay.before.flat().join(' ')), out = [];
+  // 계좌번호를 묶음의 첫 줄에만 적는 표도 있어, 표에 적힌 차례대로 이어 간다
+  const nos = new Map();
+  let last = shown;
+  for (const r of t.lay.recs) {
+    const v = isTotal(r.cells) || col === undefined ? '' : String(r.cells[col] ?? '').trim();
+    last = v || (r.cells.some(c => /계좌/.test(c)) ? acctNoIn(r.cells.join(' ')) : '') || last;
+    nos.set(r.at, last);
+  }
+  const no = x => nos.get(x.at) || shown;
+  const rows = t.out.map(x => {
+    const s = hasStock(x) ? stockFor(x, names) : null;
+    return { no: no(x), x: { ...x, ...(s || { ticker: '' }), market: s ? s.market : x.market, cls: !hasStock(x) ? '' : s ? clsOf(s) : x.market === 'X' ? 'X' : x.market || (x.cur ? (x.cur === 'USD' ? 'US' : x.cur === 'KRW' ? 'KR' : 'X') : '?') } };
+  });
+  // 어느 나라 종목인지 알 수 없는 이름은 같은 표의 다른 종목들을 따른다
+  const most = [...groupBy(rows.filter(r => r.x.cls && r.x.cls !== '?'), r => r.x.cls)].sort((a, b) => b[1].length - a[1].length)[0], rest = most ? most[0] : t.lay.us ? 'US' : 'KR';
+  for (const r of rows) if (r.x.cls === '?') r.x.cls = rest;
+  for (const list of groupBy(rows.filter(r => r.x.cls), r => r.no + '|' + r.x.cls).values()) {
+    const recs = list.map(r => r.x), base = { t, file, cls: recs[0].cls, no: list[0].no, broker: cap.broker, recs };
+    if (t.type === 'balance') { out.push({ ...base, asof: cap.asof }); continue; }
+    if (!recs.some(x => isTrade(x) || isMove(x) || x.kind === 'div')) continue;
+    // 날짜 칸의 뜻. 현금 입출금이나 예수금이 함께 있는 표(거래내역)는 대개 결제일로 적힌다
+    out.push({ ...base, basis: t.basis, ledger: colsOf(t.roles, 'cash').length > 0 || t.out.some(x => /^cash|interest|fee/.test(x.kind)), from: cap.from, to: cap.to });
+  }
+  return out;
+}
+
+// ── 7. AI에게 칸의 뜻 묻기 ──
+// 규칙으로 알아보지 못한 양식일 때만 부른다. 숫자는 언제나 파일에서 그대로 읽고, AI에는 '어느 칸이 무엇인지'만 묻는다.
+// 제목과 예시 몇 줄만 보내며, 계좌번호와 이름처럼 개인을 알 수 있는 글자는 모두 가린다 (아래 PLAIN에 있는 말만 그대로 보낸다)
+const PLAIN = /(현금|신용|융자|담보|대출|상환|매수|매도|정정|취소|체결|주문|확인|접수|완료|거부|입고|출고|입금|출금|입출|이체|대체|타사|당사|배당|분배|주식|이자|이용료|예탁금|예수금|수수료|세금|거래세|농특세|소득세|주민세|원천징수|환급|환전|외화|원화|달러|해외|국내|미국|나스닥|뉴욕|아멕스|거래소|코스피|코스닥|코넥스|장내|장외|시간외|정규장|프리마켓|애프터마켓|보통|지정가|시장가|공모|청약|유상|무상|증자|감자|분할|병합|합병|교환|전환|권리|단수주|액면|상장폐지|결제|정산|채권|펀드|금현물|보관료|기타|일반|종합|위탁|취득|처분|인수|양도|양수|반환|지급|납부|납입|만기|재투자|청산|배정|소각|전입|전출|해지|신규|거래|매매|잔고|평가|합계|소계|buy|sell|bought|sold|dividend|deposit|withdrawal|withdraw|fee|tax|interest|transfer|split|usd|krw|nasdaq|nyse|amex|kospi|kosdaq|hts|mts|[()[\]{}\-_/·.,:+%*&~\s]+)/gi;
+const MASK = s => `(글자 ${String(s).length}자)`;
+function veil(v) {
+  const s = String(v).trim();
+  if (!s) return '';
+  if (/\d{4,}|\d[\d\-*xX ]{5,}\d/.test(s)) return '(번호)';
+  if (/^[A-Z]{1,5}$/.test(s)) return '(영문 대문자)';   // 종목코드일 수도, 사람 이름일 수도 있다
+  const parts = s.split(PLAIN);
+  if (parts.length < 2) return MASK(s);
+  return parts.map((x, i) => i % 2 ? x : x.replace(/[^\d\s]/g, '○')).join('').slice(0, 40);
+}
+// 칸 제목: 번호와 사람 이름처럼 보이는 말, '고객명' 바로 옆의 모르는 말, 제목에 쓰이지 않는 영문을 가린다
+const WORD_EN = /^(tr|trade|trades|traded|order|orders|exec|executed|execution|settle|settled|settlement|date|time|day|qty|quantity|shares?|units?|vol|volume|price|avg|average|amt|amount|gross|net|total|sum|fees?|commission|cm|charges?|tax|taxes|tx|side|type|kind|class|action|b\/?s|buy|sell|bought|sold|symbol|ticker|code|isin|cusip|sedol|name|security|stock|item|itm|product|description|desc|details?|currency|cur|ccy|fx|rate|exchange|market|mkt|balance|bal|position|holdings?|cost|basis|value|val|profit|loss|pnl|p\/?l|p&l|gain|unrealized|realized|return|yield|dividends?|interest|account|acct|no|num|number|id|ref|reference|remarks?|notes?|memo|status|state|local|foreign|domestic|usd|krw|us|kr|dt|bk|exe|px|proceeds|principal|open|close|last|current|and|of|the|in|per|for|to|from)$/i;
+function veilHead(names, i) {
+  const h = String(names[i] || '');
+  if (h && i && roleOf(names[i - 1]) === 'who' && !roleOf(h)) return MASK(h);
+  const odd = w => nameLike(w) || /^[가-힣]{2,4}님/.test(w) || (/^[a-z]{2,}$/i.test(w) && !WORD_EN.test(w) && !roleOf(w));
+  return h.split(/([\s()[\]{}<>,:;·|/]+)/).map((w, n) => n % 2 ? w : /\d{4,}/.test(w) ? '(번호)' : odd(w) ? MASK(w) : w).join('').slice(0, 40);
+}
+// 큰 수는 앞 세 자리만 남긴다 (칸의 뜻을 아는 데는 충분하고, 계좌번호나 전화번호가 숫자 칸에 섞여 있어도 드러나지 않는다)
+const rough = n => { const u = Math.abs(n) < 1e4 ? 1e-4 : 10 ** (Math.floor(Math.log10(Math.abs(n))) - 2); return String(+(Math.round(n / u) * u).toFixed(4)); };
+const MONEY = /^(krw|usd|jpy|hkd|cny|eur|gbp|vnd|twd|sgd|aud|cad|chf|us\$|\$|₩|원화?|달러|미국달러)$/i;
+// 종목코드로 보이는지. 영문만 적힌 것은 종목코드 칸이거나 앱에 있는 종목일 때만
+const codeLike = v => { const s = String(v).trim(), one = stockOf([s], ''); return one.isin || (one.code && /\d/.test(s)) ? 'num' : one.code && s === s.toUpperCase() ? 'abc' : ''; };
+// 예시 한 칸. col = { role, fixed: 모든 줄이 같은지, coded: 종목코드가 여럿 적힌 칸인지 }, known = 앱에 이미 있는 종목의 이름이나 코드인지
+function sample(v, { role, fixed, coded }, known) {
+  if (v === '' || v === undefined || v === null) return '';
+  const s = String(v).trim(), n = num(v), like = codeLike(v);
+  if (['acct', 'who'].includes(role)) return n !== null || /\d{4}/.test(s) ? '(번호)' : MASK(s);
+  if (like && !fixed && (role === 'code' || (like === 'num' && coded) || known(s))) return s;
+  const day = typeof v === 'string' || (v > 19900000 && v < 21000000) ? dayOf(v) : '', time = typeof v === 'string' && /:\d\d/.test(v) ? timeOf(v) : '';
+  if (day || time) return [day, time].filter(Boolean).join(' ');   // 날짜와 함께 적힌 다른 글자는 보내지 않는다
+  if (n !== null) return Number.isInteger(n) && (Math.abs(n) >= 1e9 || /^0\d{5,}/.test(s) || (fixed && Math.abs(n) >= 1e5)) ? '(번호)' : rough(n);
+  return MONEY.test(s) ? s : role === 'name' ? '(종목 이름)' : known(s) ? s : veil(s);
+}
+// → { ask: 보낼 내용, back: 가린 글자 → 원래 글자들 }
+function question(t, names) {
+  const { lay } = t, codes = new Set([...names.values()].filter(Boolean).map(s => s.ticker)), known = s => names.has('n:' + normName(s)) || codes.has(String(s).toUpperCase()), rich = r => r.cells.filter(v => v !== '').length, seen = new Set(), rows = [];
+  const list = lay.recs.filter(r => !isTotal(r.cells) && r.cells.filter(v => v !== '' && num(v) !== null).length > 1);
+  // 채워진 칸이 서로 다른 줄부터 고른다
+  for (const r of [...list].sort((a, b) => rich(b) - rich(a))) { const shape = r.cells.map(v => v === '' ? 0 : num(v) !== null ? 1 : 2).join(''); if (!seen.has(shape) && seen.size < 4) { seen.add(shape); rows.push(r); } }
+  for (const r of list) if (rows.length < 6 && !rows.includes(r)) rows.push(r);
+  rows.sort((a, b) => a.at - b.at);
+  const back = new Map(), hide = w => { const v = veil(w); back.set(flat(v), [...new Set([...(back.get(flat(v)) || []), w])]); return v; };
+  const columns = lay.names.map((head, i) => {
+    const role = roleOf(head), all = [...new Set(list.map(r => String(r.cells[i] ?? '')).filter(Boolean))], fixed = all.length === 1 || list.length < 3, coded = all.filter(codeLike).length > Math.max(2, all.length * 0.8 - 1);
+    const few = list.length > 4 && all.length > 1 && all.length <= 12 && !['acct', 'who', 'name', 'code'].includes(role) && all.every(v => !dayOf(v) && (num(v) === null || /^\d{1,2}$/.test(v)));
+    return { i, head: veilHead(lay.names, i), cells: rows.map(r => sample(r.cells[i], { role, fixed, coded }, known)), ...(few && { values: all.map(v => num(v) !== null || known(v) || MONEY.test(v) ? v : hide(v)) }) };
+  }).filter(c => c.head || c.cells.some(Boolean));
+  const words = [...new Set(t.out.filter(x => x.kind === '?' && x.qty > 0).map(x => x.word))].slice(0, 40).map(hide);
+  return { ask: { mode: 'table', columns, words, names: [] }, back };
+}
+async function callAI(body) {
+  const r = await within(fetch('/api/parse-trades', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }), 60000);
+  if (!r) throw fail('AI가 1분 안에 답하지 않았습니다');
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw fail(d.detail || d.error || `AI 응답 오류 (${r.status})`);
+  return d;
+}
+const ROLE_IDS = new Set([...HEADS.map(h => h[0]), 'x']), KIND_IDS = ['buy', 'sell', 'in', 'out', 'corp', 'offer', 'div', 'interest', 'fx', 'cashin', 'cashout', 'fee', 'etc'];
+// AI의 답 → 양식. 정해진 말이 아니면 버리고, 날짜 칸이 체결일인지 결제일인지는 앱이 시세로 다시 가린다
+function learn(ans, lay, back) {
+  const cols = {}, words = {}, list = v => Array.isArray(v) ? v : [];
+  for (const c of list(ans.columns)) if (c && lay.names[c.index] !== undefined && ROLE_IDS.has(c.role)) cols[c.index] = c.role;
+  const days = Object.keys(cols).filter(i => ['tday', 'date'].includes(cols[i]));
+  for (const i in cols) if ((cols[i] === 'tday' || (cols[i] === 'sday' && !days.length)) && roleOf(lay.names[i]) !== cols[i]) cols[i] = 'date';
+  for (const w of list(ans.words)) if (w && KIND_IDS.includes(w.kind)) { const mine = back.get(flat(w.word)) || [w.word]; if (mine.length === 1) words[flat(mine[0])] = w.kind; }   // 가린 뒤에 같아진 말들은 어느 것인지 몰라 쓰지 않는다
+  return { cols, words, ...(['trades', 'balance'].includes(ans.type) && { type: ans.type }) };
+}
+// 모르는 표를 AI에게 물어 다시 읽는다. 답을 넣어 읽은 것이 정말로 더 잘 맞을 때만 쓴다 (검산은 doubts가 한다)
+async function askTable(t, table, forms, names) {
+  if (!t.lay || t.lay.recs.length < 1) return t;
+  const { ask, back } = question(t, names), form = learn(await callAI(ask), t.lay, back), sig = signature(t.lay.names);
+  const next = { ...understand(table, { ...forms, [sig]: form }), byAI: true }, good = next.type && (!t.type || doubts(next).length < doubts(t).length || next.score > t.score * 1.02);
+  return good ? { ...next, sig, form } : { ...t, sig, tried: true };
+}
+
+// ── 8. 종목 찾기: 이름만 적힌 종목 ──
+// 국내는 네이버 검색에서 이름이 똑같은 것만, 미국은 AI가 알려 준 티커의 그날 종가가 거래 단가와 비슷할 때만 쓴다. 나머지는 사용자가 고른다
+const unknownStocks = (tables, names) => {
+  const out = new Map();
+  for (const t of tables) for (const x of t.out) {
+    // 사고판 줄과 입출고, 잔고의 종목만 찾는다 (이체한 줄의 이름 칸에는 사람 이름이 적혀 있을 수 있다)
+    if (!hasStock(x) || x.market === 'X' || !(x.qty > 0) || !(t.type === 'balance' || isTrade(x) || isMove(x)) || stockFor(x, names)) continue;
+    const id = nameId(x), had = out.get(id) || { id, name: x.name || x.isin, isin: x.isin, cur: x.cur || (t.lay.us ? 'USD' : 'KRW'), free: !x.cur && !t.lay.us, n: 0, seen: [] };   // free = 어느 나라 돈인지 적혀 있지 않다
+    had.n++;
+    if (x.day && x.price > 0 && isTrade(x)) had.seen.push({ day: x.day, price: x.price }); else if (x.now > 0) had.seen.push({ day: '', price: x.now });
+    out.set(id, had);
+  }
+  return [...out.values()];
+};
+// 그 종목의 종가와 단가가 비슷한지 (날짜 칸이 결제일일 수 있어 며칠 앞까지 본다)
+function fitsPrice(seen, h) {
+  const closes = h && h.closes, days = closes ? Object.keys(closes).sort() : [];
+  if (!days.length || !seen.length) return false;
+  const near = ({ day, price }) => { const upto = day ? days.filter(d => d <= day).slice(-4) : days.slice(-1); return upto.some(d => Math.abs(closes[d] / price - 1) < 0.2); };
+  return seen.filter(near).length >= seen.length * 0.7;
+}
+// asked = 이미 찾아 본 이름들 (다시 묻지 않는다)
+async function findStocks(tables, names, say, asked = new Set()) {
+  const need = unknownStocks(tables, names).filter(x => !asked.has(x.id)), found = new Map();
+  if (!need.length) return found;
+  for (const x of need) asked.add(x.id);
+  say('종목을 찾고 있습니다');
+  const kr = need.filter(x => x.cur !== 'USD'), us = need.filter(x => x.cur === 'USD');
+  for (let i = 0; i < kr.length; i += 6) await Promise.all(kr.slice(i, i + 6).map(async x => { const hit = await resolveKrCode(x.name); if (hit && hit.exact) found.set(x.id, { ticker: hit.code, market: 'KR', name: hit.name }); }));
+  // 이름이 그대로 티커인 것 (AAPL)
+  const guess = new Map(us.filter(x => /^[A-Z]{1,5}$/.test(x.name)).map(x => [x.id, { ticker: x.name, market: 'US', name: x.name }]));
+  const rest = us.filter(x => !guess.has(x.id));
+  if (rest.length) {
+    say('종목 이름으로 티커를 찾고 있습니다 (AI)');
+    try {
+      const d = await callAI({ mode: 'table', columns: [], words: [], names: rest.slice(0, 60).map(x => ({ name: x.name, cur: x.cur, ...(x.seen[0] || {}) })) });
+      for (const n of Array.isArray(d.names) ? d.names : []) { const x = rest.find(r => flat(r.name) === flat(n.name)), tk = String(n.ticker || '').toUpperCase().trim(); if (x && n.market === 'US' && /^[A-Z]{1,5}([.-][A-Z]{1,2})?$/.test(tk)) guess.set(x.id, { ticker: tk.replace('-', '.'), market: 'US', name: x.name, byAI: true }); }
+    } catch(e) {}
+  }
+  if (guess.size) {
+    const hist = await histOf([...guess.values()], [...us.flatMap(x => x.seen.map(s => s.day)).filter(Boolean)].sort()[0]);
+    for (const x of us) { const g = guess.get(x.id); if (g && fitsPrice(x.seen, hist[g.ticker + ':US'])) found.set(x.id, g); }
+  }
+  return found;
+}
+// 첫 거래 3주 앞부터의 종가와 환율. 장이 열린 날을 알아야 하므로 삼성전자와 애플, 금 ETF는 언제나 함께 받는다
+const histOf = (items, from) => fetchCloses(+addDay(from || localDay(), -45).slice(0, 4) - (addDay(from || localDay(), -45).slice(5) < '12-10' ? 1 : 0), [{ ticker: '005930', market: 'KR' }, { ticker: '411060', market: 'KR' }, { ticker: 'AAPL', market: 'US' }, ...items]);
+
+// ── 9. 넣기 화면 ──
+// 파일 고르기 → 읽기 → 무엇이 바뀌는지 보여 주기 → [앱에 넣기]. 누르기 전에는 앱의 기록을 바꾸지 않는다
+// 양식(칸의 뜻, 날짜 칸이 거래일인지 결제일인지)·종목 이름·계좌는 넣은 뒤에 기억해 두고 다음에 다시 묻지 않는다. 계좌번호는 끝 3자리만 기억한다
+const MEMO = 'pf_broker_form', memo = () => { try { return JSON.parse(localStorage.getItem(MEMO)) || {}; } catch(e) { return {}; } };
+const KINDS_KO = { buy: '매수', sell: '매도', in: '입고', out: '출고', corp: '분할·무상증자', offer: '공모·유상청약', div: '배당금', interest: '이자', fx: '환전', cashin: '입금', cashout: '출금', fee: '수수료·세금', etc: '상관없음 (넣지 않음)' };
+const ROLE_KO = [['', '(상관없음)'], ['date', '거래한 날'], ['sday', '결제일'], ['time', '시각'], ['kind', '매수·매도 구분'], ['code', '종목코드'], ['name', '종목명'], ['qty', '수량'], ['price', '단가'], ['amt', '금액'], ['fee', '수수료'], ['tax', '세금'], ['net', '정산금액'], ['left', '잔고 수량'], ['cur', '통화'], ['fx', '환율'],
+  ['bq', '매수 수량'], ['bp', '매수 단가'], ['ba', '매수 금액'], ['sq', '매도 수량'], ['sp', '매도 단가'], ['sa', '매도 금액'], ['avg', '매입 단가'], ['cost', '매입 금액'], ['now', '현재가'], ['value', '평가 금액']];
+let F = null, turn = 0;
+const fresh = () => ({ step: 'pick', say: '', err: '', note: '', tables: [], bad: [], parts: [], set: new Map(), forms: { ...memo().forms }, tried: new Set(), names: new Map(), asked: new Set(), skip: new Set(), unknown: [], hist: null, cal: null, today: localDay(), res: null, far: [], edges: [], holes: [], clash: [], stamp: '', edit: '', more: new Set(),
+  ans: { now: new Map(), avg: new Map(), keep: new Set(), move: new Set(), real: new Map(), hand: new Set() } });
+const draw = () => { if (journalView === 'files' && document.getElementById('journal-modal').classList.contains('open')) renderJournalContent(); };
+
+// ① 파일 읽기
+async function take(files) {
+  const me = ++turn, gone = () => me !== turn, say = t => { if (!gone()) { F.say = t; draw(); } };
+  Object.assign(F, { step: 'busy', err: '', note: '' });
+  for (const f of files) {
+    const id = [f.name, f.size, f.lastModified].join('|');
+    say(`${f.name} 읽는 중`);
+    let book = null, why = '파일을 읽지 못했습니다';
+    try { book = await readBook(new Uint8Array(await f.arrayBuffer())); } catch(e) { why = e.say || why; }
+    if (gone()) return;
+    // 같은 파일을 다시 고르면 새로 읽는다. 이름만 같은 다른 파일은 따로 둔다 (겹친 거래는 한 번만 센다)
+    F.bad = F.bad.filter(b => b.id !== id);
+    F.tables = F.tables.filter(x => x.from !== id);
+    if (!book) { F.bad.push({ id, file: f.name, why }); continue; }
+    const sheets = book.filter(s => s.rows.filter(r => !isBlank(r)).length > 1);
+    const mine = sheets.map((sheet, i) => { const table = { ...sheet, file: f.name }; return { id: id + '/' + i, from: id, file: f.name, sheet: sheets.length > 1 ? sheet.name : '', saved: f.lastModified > 1.4e12 ? localDay(new Date(f.lastModified)) : '', table, t: understand(table, F.forms), aiErr: '' }; });
+    const got = mine.filter(x => x.t.type), use = got.length ? got : mine.filter(x => x.t.lay).sort((a, b) => b.t.lay.recs.length - a.t.lay.recs.length).slice(0, 1);   // 표지나 안내만 적힌 시트는 말하지 않는다
+    if (!got.length && use.length && isEmptyTable(use[0].t.lay)) { F.bad.push({ id, file: f.name, why: '표에 적힌 거래가 한 건도 없습니다. 조회기간을 확인해 주세요' }); continue; }
+    for (const x of use) { await askForm(x, say); if (gone()) return; }
+    F.tables.push(...use);
+    if (!use.length) F.bad.push({ id, file: f.name, why: '거래내역이나 잔고 표를 찾지 못했습니다' });
+  }
+  await match(me);
+}
+// 규칙으로 읽은 것이 미심쩍으면 AI에게 칸의 뜻을 묻는다 (같은 양식은 한 번만)
+async function askForm(x, say) {
+  const { lay } = x.t, sig = lay && signature(lay.names);
+  if (!doubts(x.t).length || !lay || F.tried.has(sig) || (F.forms[sig] || {}).hand || !lay.recs.some(r => r.cells.filter(v => v !== '' && num(v) !== null).length > 1)) return;
+  say('처음 보는 양식이라 AI에 칸의 뜻을 묻고 있습니다. 1분까지 걸릴 수 있습니다');
+  const { forms, tried } = F;
+  try {
+    x.t = await askTable(x.t, x.table, forms, appNames());
+    if (x.t.byAI) forms[x.t.sig] = x.t.form;
+    tried.add(sig);
+  } catch(e) { x.aiErr = e.say || 'AI에 연결하지 못했습니다'; }
+}
+
+// ② 종목·시세·계좌 → 계산
+const namesNow = () => new Map([...[...appNames()].filter(n => n[1]), ...Object.entries(memo().names || {}), ...F.names]);
+const isReady = x => !!x.t.type && !(doubts(x.t).length && !x.fine);
+const readyTables = () => F.tables.filter(isReady).map(x => x.t);
+async function match(me) {
+  const gone = () => me !== turn, say = t => { if (!gone()) { F.say = t; draw(); } };
+  Object.assign(F, { step: 'busy', err: '' });
+  try {
+    const found = await findStocks(readyTables(), namesNow(), say, F.asked);
+    if (gone()) return;
+    for (const [id, s] of found) F.names.set(id, s);
+    sort();
+    const days = F.parts.flatMap(p => [p.from, ...p.recs.map(x => x.day)]).filter(Boolean).sort(), kinds = new Set(F.parts.map(p => p.cls)), items = new Map();
+    for (const s of [...F.parts.flatMap(p => p.recs), ...pf, ...journalLog.flatMap(e => e.trades || [])]) if (s.ticker && ['KR', 'US'].includes(s.market) && kinds.has(clsOf(s)) && !nameOnly(s)) { const t = canonTicker(s.ticker, s.market); items.set(t + ':' + s.market, { ticker: t, market: s.market }); }
+    if (F.parts.length) {
+      say('그동안의 종가와 환율을 받고 있습니다');
+      const hist = await histOf([...items.values()], days[0]), ok = k => hist[k] && hist[k].closes;
+      if (gone()) return;
+      if (!ok('005930:KR') || (kinds.has('US') && (!ok('AAPL:US') || !ok('USDKRW:FX')))) F.err = '시세 서버에서 그동안의 종가와 환율을 받지 못했습니다. 날짜와 환율을 확인할 수 없어 여기서 멈췄습니다';
+      Object.assign(F, { hist, today: localDay() });
+      F.cal = { KR: calendar(hist, false, days[0] || F.today, F.today), US: calendar(hist, true, days[0] || F.today, F.today) };
+    }
+  } catch(e) { if (gone()) return; console.error(e); F.err = '파일을 맞춰 보다가 문제가 생겼습니다: ' + (e.say || e.message); }
+  F.step = 'check';
+  if (!F.err) plan();
+  draw();
+  const m = document.querySelector('#journal-modal .modal');
+  if (m) m.scrollTop = 0;
+}
+// 표 → 계좌·시장별 조각
+const last3 = no => no.replace(/\D/g, '').slice(-3);
+function sort() {
+  const names = namesNow(), seen = new Map();
+  F.parts = F.tables.filter(isReady).flatMap(x => partsOf(x.t, x.file, names).map(p => {
+    const id = [x.id, last3(p.no), p.cls].join('/'), n = seen.get(id) || 0, end = p.recs.map(r => r.day || '').sort().pop() || '';
+    seen.set(id, n + 1);
+    return { ...p, id: n ? id + '#' + n : id, x, saved: x.saved >= end ? x.saved : '', loose: p.recs.some(r => hasStock(r) && !r.ticker && r.cls !== 'X') };   // loose = 어느 종목인지 모르는 이름이 섞여 있음
+  }));
+  F.unknown = unknownStocks(readyTables(), names).filter(u => !F.skip.has(u.id));
+}
+const setOf = p => { if (!F.set.has(p.id)) F.set.set(p.id, {}); return F.set.get(p.id); };
+const acctName = a => a === BARE ? '계좌 이름 없이 넣은 종목' : a || '미지정', hasBare = () => pf.some(s => !s.acct) || journalLog.some(e => (e.trades || []).some(t => t.ticker && !t.acct));
+// 어느 계좌의 파일인지: 앱 기록과 가장 많이 맞는 계좌 → 전에 골랐던 계좌 → 증권사 이름이 든 계좌
+function guessAcct(p) {
+  const hits = new Map(), add = (a, n) => hits.set(a, (hits.get(a) || 0) + n), names = [...acctList(), BARE];
+  if (p.t.type === 'trades') {
+    const mine = groupBy(p.recs.filter(x => isTrade(x) && x.ticker), x => x.ticker + '|' + x.kind + '|' + cleanQty(x.qty));
+    for (const e of journalLog) for (const t of e.trades || []) if (t.type !== 'adjust' && t.ticker && clsOf(t) === p.cls && (mine.get(canonTicker(t.ticker, t.market) + '|' + t.type + '|' + cleanQty(t.qty)) || []).some(x => daysApart(x.day, e.date) <= 5)) add(t.acct || BARE, 1);
+  } else for (const x of p.recs) for (const s of pf) if (x.ticker && clsOf(s) === p.cls && canonTicker(s.ticker, s.market) === x.ticker) add(s.acct || BARE, Math.abs(s.qty - x.qty) < QTY_EPS ? 2 : 1);
+  const [top, next] = [...hits].filter(h => names.includes(h[0])).sort((a, b) => b[1] - a[1]), saved = (memo().accts || {})[last3(p.no) + '|' + p.cls];
+  if (top && top[1] >= 2 && (!next || top[1] >= next[1] * 2)) return top[0];
+  if (p.no && saved && names.includes(saved)) return saved;
+  const holds = [...new Set(pf.filter(s => clsOf(s) === p.cls).map(s => s.acct || BARE))];
+  return acctForBroker(p.broker, p.cls === 'US' ? 'US' : 'KR') || (top && (!next || top[1] > next[1]) ? top[0] : '') || (holds.length === 1 && !p.broker ? holds[0] : '');
+}
+function plan() {
+  try { count(); } catch(e) { console.error(e); F.err = '파일을 맞춰 보다가 문제가 생겼습니다: ' + (e.say || e.message); }
+}
+// 잔고 파일 한 조각 → 종목마다 하나. 같은 종목이 여러 줄이면(현금·신용, 산 날마다 나눈 것) 더한다. 어느 줄이 맞는지 알 수 없으면 unsure
+function holdRows(p) {
+  return [...groupBy(p.recs.filter(r => r.ticker), r => r.ticker + ':' + r.market).values()].map(rows => {
+    const close = closeOn((F.hist[rows[0].ticker + ':US'] || {}), p.asof);
+    // 미국 종목의 평단이 종가의 100배가 넘으면 원화로 적힌 것이다
+    const list = rows.map(r => r.market === 'US' && close && close.close > 0 && r.avg / close.close > 100 ? { ...r, avg: 0, fx: 0, won: true } : r), [r] = list;
+    if (r.won) p.won = true;
+    if (list.length < 2) return r;
+    const qty = cleanQty(total(list, x => x.qty)), all = list.length > 2 && list.find(x => Math.abs(qty - 2 * x.qty) < QTY_EPS);   // 나눈 줄들 아래에 그 합계 줄이 함께 있는 것
+    if (all) return all;
+    const cost = total(list, x => x.avg * x.qty), fx = list.every(x => x.fx > 0) && cost ? total(list, x => x.avg * x.qty * x.fx) / cost : 0;
+    const odd = list.some((x, i) => (x.now > 0 && r.now > 0 && Math.abs(x.now / r.now - 1) > 1e-4) || list.some((y, j) => j < i && Math.abs(x.qty - y.qty) < QTY_EPS && nearNum(x.avg, y.avg)));   // 현재가가 서로 다르거나 똑같은 줄이 둘이다
+    return { ...r, qty, avg: list.every(x => x.avg > 0) ? cost / qty : 0, fx, unsure: odd, rows: list.length };
+  });
+}
+// 같은 계좌·같은 날의 잔고 파일이 여럿이면: 내용이 같으면 하나로, 계좌번호가 다르면 더하고, 그 밖에 서로 다르면 쓰지 않고 알린다
+function gatherBalances() {
+  const out = [];
+  F.clash = [];
+  for (const p of F.parts) if (p.t.type === 'balance') p.rows = holdRows(p);
+  for (const list of groupBy(F.parts.filter(p => p.t.type === 'balance' && isUsed(p)), p => [homeOf(p), p.cls, p.asof].join('|')).values()) {
+    const same = (a, b) => a.rows.length === b.rows.length && a.rows.every(x => b.rows.some(y => y.ticker === x.ticker && y.market === x.market && Math.abs(x.qty - y.qty) < QTY_EPS)), own = [];
+    for (const p of [...list].sort((a, b) => b.rows.filter(r => r.avg > 0).length - a.rows.filter(r => r.avg > 0).length)) if (!own.some(q => same(q, p) && !otherAcct(q.no, p.no))) own.push(p);
+    if (own.length > 1 && !own.every((a, i) => own.every((b, j) => i === j || otherAcct(a.no, b.no)))) { F.clash.push(own); continue; }
+    const rows = own.length < 2 ? own[0].rows : [...groupBy(own.flatMap(p => p.rows), r => r.ticker + ':' + r.market).values()].map(l => { const qty = cleanQty(total(l, r => r.qty)); return l.length < 2 ? l[0] : { ...l[0], qty, avg: l.every(r => r.avg > 0) ? total(l, r => r.avg * r.qty) / qty : 0, fx: 0, unsure: l.some(r => r.unsure) }; });
+    out.push({ acct: own[0].acct, cls: own[0].cls, asof: own[0].asof, rows, loose: own.some(p => p.loose) });
+  }
+  return out;
+}
+// 미국 거래의 단가를 원화로만 적은 표: 단가가 종가에 환율을 곱한 것쯤 된다 → 그날의 환율로 나눈다
+function toDollar(p) {
+  const fx = x => x.fx || rateOn(F, x.day), T = p.recs.filter(x => isTrade(x) && x.ticker && x.price > 0).map(x => [x, (closeOn(F.hist[x.ticker + ':US'] || {}, x.day) || {}).close, fx(x)]).filter(t => t[1] > 0 && t[2] > 0);
+  if (!T.length || T.filter(([x, close, r]) => Math.abs(Math.log(x.price / close / r)) < 0.3).length < T.length * 0.7) return;
+  p.won = true;
+  p.recs = p.recs.map(x => { const r = fx(x); return r > 0 ? { ...x, price: x.price / r, amt: (x.amt || 0) / r, fee: (x.fee || 0) / r, tax: (x.tax || 0) / r } : x; });
+}
+function count() {
+  F.stamp = dataStamp();
+  sort();
+  for (const p of F.parts) {
+    const mine = setOf(p);
+    if (mine.acct === undefined) mine.acct = p.cls === 'X' ? LEFT_OUT : guessAcct(p);
+    p.acct = mine.acct;
+    if (p.t.type === 'balance') { p.known = !!(mine.asof || p.asof); p.asof = mine.asof || p.asof || (p.saved && p.saved < F.today ? p.saved : F.today); continue; }
+    if (p.cls === 'US') toDollar(p);
+    p.stated = !!(p.from || p.to);
+    Object.assign(p, { from: mine.from || p.from, to: mine.to || p.to });
+  }
+  const deals = F.parts.filter(p => p.t.type === 'trades');
+  pickLags(deals, F.hist, F.cal, memo().lags, p => setOf(p).lag);
+  for (const p of deals) dateEvents(p, F.cal[p.cls === 'US' ? 'US' : 'KR'], F.today);
+  F.res = planFiles({ parts: deals, balances: gatherBalances(), hist: F.hist, cal: F.cal, today: F.today, answers: F.ans });
+  // 단가가 그날 시세와 크게 다른 거래: 종목이나 칸을 잘못 알아본 것일 수 있다 (분할 전의 거래도 여기에 걸린다)
+  F.far = F.res.groups.flatMap(g => g.events.filter(isTrade).map(x => ({ x, close: closeAt(F.hist, x, x.day) })).filter(({ x, close }) => close > 0 && Math.abs(Math.log(x.price / close)) > (x.market === 'US' ? 0.42 : 0.32)));
+  // 조회기간이 적혀 있지 않은 파일: 담은 기간의 바로 바깥에 앱에만 있는 기록이 있으면, 거기까지 조회한 파일인지 묻는다 (그렇다면 파일에 없는 기록이므로 지운다)
+  const paired = new Set([...F.res.keys.values()].flatMap(k => [...k.pairs.keys()]));
+  F.holes = F.res.groups.flatMap(holesOf);
+  F.edges = F.res.groups.filter(g => g.ranges.length && !g.only && !g.parts.some(p => p.stated || setOf(p).span)).map(g => {
+    const parts = g.parts.filter(p => p.range).sort((a, b) => a.range[0] < b.range[0] ? -1 : 1), first = parts[0].range[0], end = parts.map(p => p.saved || F.today).sort().pop();
+    const out = journalLog.flatMap(e => (e.trades || []).filter(t => t.type !== 'adjust' && t.ticker && (t.acct || '') === g.acct && clsOf(t) === g.cls && !paired.has(t)).map(t => ({ t, day: sessionDay(e, t) }))).filter(({ t, day }) => day <= end && day >= first.slice(0, 5) && !g.covers(day, canonTicker(t.ticker, t.market)));
+    return { g, parts, end, early: out.filter(x => x.day < first), late: out.filter(x => x.day > first) };
+  }).filter(x => x.early.length || x.late.length);
+}
+// 어느 파일에도 없는 기간: 지난번에 넣은 파일과 이번 파일 사이, 또는 이번에 고른 파일들 사이
+function holesOf(g) {
+  if (!g.ranges.length || g.only) return [];
+  const cal = F.cal[g.cls === 'US' ? 'US' : 'KR'], first = g.ranges[0][0], out = [], hole = (a, b) => { const to = cal.before(b); if (to > a) out.push({ g, from: addDay(a, 1), to }); };
+  const last = journalLog.filter(e => e.file && e.file[0] < first && (e.trades || []).some(t => (t.acct || '') === g.acct && clsOf(t) === g.cls)).map(e => e.file[1]).sort().pop();
+  if (last) hole(last, first);
+  const stated = g.parts.filter(p => p.range && p.from && p.to).map(p => p.range).sort((a, b) => a[0] < b[0] ? -1 : 1);
+  stated.reduce((end, r) => { if (end) hole(end, r[0]); return end > r[1] ? end : r[1]; }, '');
+  return out;
+}
+// 바뀌는 종목들
+const qtyMoved = p => Math.abs(p.before.qty - p.after.qty) > QTY_EPS;
+const avgMoved = p => p.after.qty > QTY_EPS && Math.abs(p.before.avg / p.after.avg - 1) > AVG_GAP, fxMoved = p => p.market === 'US' && p.after.qty > QTY_EPS && p.before.qty > QTY_EPS && p.before.fx > 0 && p.after.fx > 0 && Math.abs(p.before.fx / p.after.fx - 1) > AVG_GAP;
+const movedNow = () => F.res.plan.positions.filter(p => qtyMoved(p) || avgMoved(p) || fxMoved(p));
+// 계산한 수량이 지금과 같아도 다른 후보가 있으면 묻는다. 후보가 하나뿐이면 묻지 않고 '한번 봐 주세요'에 적어 둔다
+const sameQty = a => Math.abs(a.value - a.now) <= QTY_EPS, others = a => a.options.filter(o => Math.abs(o.qty - a.value) > QTY_EPS && Math.abs(o.qty - a.now) > QTY_EPS).slice(0, 2);
+const openAsks = () => F.res.asks.filter(a => !a.answered && (a.must || !sameQty(a) || others(a).length)), vagueAsks = () => F.res.asks.filter(a => !a.answered && !a.must && sameQty(a) && !others(a).length);
+const openReal = () => F.res.real.filter(r => r.typed && r.to !== r.was && !F.ans.real.has(r.id));
+const isUsed = p => p.acct && p.acct !== LEFT_OUT;
+const blocks = () => [
+  ...F.tables.filter(x => !isReady(x)).map(x => `${x.file}: 칸을 확인해 주세요`),
+  ...(F.unknown.length ? [`어느 종목인지 모르는 이름이 ${F.unknown.length}개 있습니다`] : []),
+  ...F.parts.filter(p => !p.acct).map(p => `${p.x.file}: 계좌를 골라 주세요`),
+];
+
+// ③ 넣기
+async function put() {
+  pullFromStorage();
+  if (F.today !== localDay()) { await match(++turn); if (F) { F.note = '날짜가 바뀌어 다시 계산했습니다. 바뀐 내용을 보고 다시 눌러 주세요'; draw(); } return; }
+  if (F.stamp !== dataStamp()) { plan(); F.note = '그 사이 앱의 기록이 바뀌어 다시 계산했습니다. 바뀐 내용을 보고 다시 눌러 주세요'; draw(); return; }
+  const todo = [...openAsks().map(a => `· ${stockLabel(a.k)}: ${fmtQty(a.now, a.k.market)}${!sameQty(a) ? ` → ${fmtQty(a.value, a.k.market)}` : ` 그대로 (${a.must ? '파일에는 산 기록이 없음' : `다른 계산으로는 ${others(a).map(o => fmtQty(o.qty, a.k.market)).join(' 또는 ')}`})`}`), ...openReal().map(r => `· ${r.acct || '미지정'} ${yearWord(r)} 실현 수익금: ${won(r.was)} → ${won(r.to)}`)];
+  if (todo.length && !await confirmFresh(`아직 고르지 않은 것이 ${todo.length}개 있습니다.\n\n${todo.slice(0, 12).join('\n')}${todo.length > 12 ? `\n… 외 ${todo.length - 12}개` : ''}\n\n이대로 넣을까요?`)) return;
+  if (!await keepUndo('증권사 파일 넣기', false, { adds: true })) return;
+  const { res } = F, moved = movedNow(), count = how => res.changes.filter(c => c.how === how).length, cut = res.gone.filter(g => !g.keep).length, fixed = count('date') + count('fix');
+  const ok = saveTogether(() => {
+    applyPlan(res.plan);
+    if (res.freed) { journalBaseline = null; saveBaseline(); checkCache = null; }
+    for (const d of dailyPnl) if (res.plan.links.has(d.journalId)) d.journalId = res.plan.links.get(d.journalId);
+    saveDailyPnl();
+    cleanDailyLinks();
+    snapshotDailyPnl();
+  }, '파일의 거래를 넣지');
+  if (!ok) { plan(); F.note = '저장 공간이 부족해 넣지 못했습니다. 앱의 기록은 그대로입니다'; draw(); return; }
+  keepMemo();
+  render();
+  sealUndo();
+  const say = moved.map(p => qtyMoved(p) ? `${stockLabel(p)} ${fmtQty(p.before.qty, p.market)} → ${fmtQty(p.after.qty, p.market)}` : avgMoved(p) ? `${stockLabel(p)} 평단 ${fmtPx(p.before.avg, p.market)} → ${fmtPx(p.after.avg, p.market)}` : `${stockLabel(p)} 매입환율 ${fmt(p.before.fx)} → ${fmt(p.after.fx)}`);
+  F = { ...fresh(), step: 'done', prev: F, done: [
+    '파일의 거래를 넣었습니다',
+    [`이미 있던 거래 ${res.same}건`, count('new') && `새로 넣은 거래 ${count('new')}건`, fixed && `고친 거래 ${fixed}건`, cut && `지운 기록 ${cut}건`].filter(Boolean).join(' · '),
+    ...say.slice(0, 15), ...(say.length > 15 ? [`… 외 ${say.length - 15}종목`] : []),
+    ...res.real.filter(r => r.to !== r.was).map(r => `${r.acct || '미지정'} ${yearWord(r)} 실현 수익금 ${won(r.was)} → ${won(r.to)}`),
+    ...(res.freed ? ['기준점은 해제했습니다 (잠가 두었던 기록까지 파일로 다시 계산했습니다)'] : []), ...takeYearNote()] };
+  turn++;
+  draw();
+  refreshAll();
+}
+function keepMemo() {
+  const m = memo(), last = (o, n) => Object.fromEntries(Object.entries(o).slice(-n)), forms = { ...m.forms }, accts = { ...m.accts }, lags = { ...m.lags };
+  for (const x of F.tables) { const sig = x.t.lay && signature(x.t.lay.names); if (sig && !sig.startsWith('#') && F.forms[sig] && isReady(x)) { delete forms[sig]; forms[sig] = F.forms[sig]; } }
+  for (const p of F.parts) if (last3(p.no) && isUsed(p)) accts[last3(p.no) + '|' + p.cls] = p.acct;
+  for (const p of F.parts) if (p.t.type === 'trades' && isUsed(p) && p.sure && p.lags.length > 1 && !lagKey(p).startsWith('#')) { delete lags[lagKey(p)]; lags[lagKey(p)] = p.lag; }
+  const names = { ...m.names, ...Object.fromEntries([...F.names].map(([id, s]) => [id, { ticker: s.ticker, market: s.market, name: s.name }])) };
+  try { localStorage.setItem(MEMO, JSON.stringify({ forms: last(forms, 40), accts, names: last(names, 500), lags: last(lags, 40) })); } catch(e) {}
+}
+const yearWord = r => r.settled ? `${r.year}년` : '금년', won = v => (v ? fmtSign(v) : '0') + '원';
+
+// ④ 그리기
+const on = (name, id = '', more = '') => `onclick="broker.act('${name}',this)" data-id="${esc(id)}"${more !== '' ? ` data-more="${esc(more)}"` : ''}`;
+const btn = (label, name, id, more, main) => `<button${main ? ' class="main"' : ''} ${on(name, id, more)}>${esc(label)}</button>`;
+const card = (body, btns, cls = '') => `<div class="check-item${cls && ' ' + cls}">${body}${btns ? `<div class="check-btns">${btns}</div>` : ''}</div>`;
+const sub = (t, css = '') => `<div class="yr-sub"${css && ` style="${css}"`}>${t}</div>`;
+const head = (t, help) => `<div class="check-title">${t}</div>${help ? `<div class="check-help">${help}</div>` : ''}`;
+const details = (id, cls, title, body, opened) => `<details class="${cls}"${F.more.has(id) || (opened && !F.more.has('-' + id)) ? ' open' : ''} ontoggle="broker.act('fold',this)" data-id="${esc(id)}">${title}${body}</details>`;
+const fold = (id, title, body, opened) => details(id, 'check-fold', `<summary class="check-title">${title}</summary>`, body, opened);
+const who = k => `<b>${esc(k.name || k.ticker)}</b>${k.acct ? ` <span class="yr-sub">${esc(k.acct)}</span>` : ''}`;
+const side = s => s === 'sell' ? '매도' : '매수';
+const opts = (list, now) => list.map(([v, label]) => `<option value="${esc(v)}"${String(v) === String(now) ? ' selected' : ''}>${esc(label)}</option>`).join('');
+const PART_KO = { KR: '국내주식', US: '미국주식', GOLD: '금현물', SILVER: '은', X: '다른 나라 주식' };
+const longDay = d => d ? d.replace(/-/g, '.') : '';
+const picker = (label, cls, css = '') => `<label class="${cls}" style="display:block;text-align:center;box-sizing:border-box;cursor:pointer;${css}">${label}<input type="file" multiple onchange="broker.act('file',this)" style="position:absolute;width:1px;height:1px;opacity:0"></label>`;
+const morePicker = label => picker(label, 'btn-secondary', 'padding:10px;font-size:13px;margin:0 0 6px');
+
+function view(el) {
+  if (!F) F = fresh();
+  if (F.step === 'check' && !F.err && F.stamp !== dataStamp()) { plan(); F.note = '앱의 기록이 바뀌어 다시 계산했습니다'; }
+  el.innerHTML = `<div class="modal-title" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px"><span>증권사 파일 넣기</span>
+    <button ${on('back')} style="font-size:12px;padding:4px 12px;border-radius:6px;border:1px solid var(--border);background:var(--bg3);color:var(--text2);cursor:pointer">← 뒤로</button></div>` + (F.step === 'busy' ? busyView() : F.step === 'check' ? checkView() : F.step === 'done' ? doneView() : pickView());
+}
+const pickView = () => noticeHtml() + `<div class="check-help" style="font-size:13px;color:var(--text2)">증권사에서 엑셀이나 CSV로 저장한 <b>거래내역</b> 파일을 골라 주세요. 여러 계좌의 파일을 한꺼번에 골라도 됩니다. 무엇이 바뀌는지 먼저 보여 드리고, 확인을 누르셔야 들어갑니다.</div>
+  ${picker('파일 고르기', 'q-save')}
+  <div class="check-help" style="margin-top:14px"><b style="color:var(--text2)">지금 잔고</b> 파일도 함께 고르면 수량까지 맞춰 보므로 따로 확인하실 것이 거의 없습니다.</div>
+  <div class="check-help">앱의 기록은 이 기기에만 있으니, PC에서 받은 파일은 이 기기로 옮긴 뒤 골라 주세요.</div>
+  <div class="check-help">파일은 이 기기 안에서만 읽고 서버에 올리지 않습니다. 처음 보는 양식이면 칸 제목과 예시 몇 줄(날짜·종목·수량·금액)만 AI에 보내 칸의 뜻을 묻습니다. 계좌번호와 이름은 가립니다.</div>
+  ${fold('how', '어디서 받나요?', `<div class="check-help"><b>키움 국내</b> 영웅문4 [0365] 거래내역에서 표를 오른쪽 클릭 → Excel로 저장<br><b>키움 해외</b> 영웅문Global [2110] 거래내역. 한 번에 3개월까지라 나눠 받아 모두 고르면 됩니다<br><b>키움 금현물</b> 영웅문4 [1365]<br><b>메리츠</b> 거래내역 화면의 엑셀 저장이나 파일로 보내기<br>화면 번호는 바뀌었을 수 있습니다. 기간이 서로 겹쳐도 같은 거래는 한 번만 셉니다.</div>`)}`;
+const busyView = () => `<div class="yr-sum">${sub('잠시만 기다려 주세요')}<div style="font-size:14px;font-weight:600;color:var(--text);margin-top:6px;word-break:break-all">${esc(F.say || '파일을 읽는 중')}…</div></div>`;
+const doneView = () => `<div class="notice">${F.done.filter(Boolean).map((l, i) => `<div${i ? '' : ' style="font-weight:700"'}>${esc(l)}</div>`).join('')}</div>
+  <div class="check-btns">${undoInfo() ? btn('↩ 되돌리기', 'undo') : ''}${btn('다른 파일 넣기', 'again')}${btn('일지로', 'back', '', '', true)}</div>
+  ${undoInfo() ? '<div class="check-help" style="margin-top:10px">나중에 되돌리려면 📔 일지 → 🔍 수량 점검의 되돌리기를 누르시면 됩니다.</div>' : ''}`;
+
+// 파일 한 조각(계좌·시장)
+const lagPick = p => `<div class="check-btns"><select data-id="${esc(p.id)}" onchange="broker.act('lag',this)">${opts(p.lags.map(l => [l, LAG_NAME[l]]), p.lag)}</select></div>`;
+const unsureDay = p => p.t.type === 'trades' && isUsed(p) && p.lags.length > 1 && !p.sure;
+const partTitle = p => `${PART_KO[p.cls] || p.cls} ${p.t.type === 'balance' ? '잔고' : '거래내역'}`;
+function partCard(p) {
+  const mine = setOf(p), T = p.recs.filter(isTrade), n = f => p.recs.filter(f).length, moves = n(isMove), divs = n(x => x.kind === 'div'), no = last3(p.no);
+  let html = `<div><b>${partTitle(p)}</b>${no ? ` <span class="yr-sub">계좌 끝자리 ${esc(no)}</span>` : ''}</div>`;
+  if (p.cls === 'X') return html + sub('앱은 한국과 미국 주식만 다루므로 넣지 않습니다');
+  html += p.t.type === 'balance' ? sub(`${p.recs.length}종목 · 기준일 <input type="date" class="bk-date" value="${esc(p.asof)}" data-id="${esc(p.id)}" onchange="broker.act('asof',this)">${p.known ? '' : ' (파일에 없어 받은 날로 봤습니다)'}`)
+    : sub(`매수 ${T.filter(x => x.kind === 'buy').length}건 · 매도 ${T.filter(x => x.kind === 'sell').length}건${moves ? ` · 입고·분할 ${moves}건` : ''}${divs ? ` · 배당 ${divs}건` : ''}${p.range ? ` · ${p.lag ? '거래일 ' : ''}${longDay(p.range[0])} ~ ${longDay(p.range[1])}` : ''}`);
+  if (p.won) html += sub(p.t.type === 'balance' ? '평단이 원화로 적혀 있어 수량만 맞춥니다' : '단가가 원화로 적혀 있어 그날의 환율로 나눠 달러로 바꿨습니다. 실제 체결가와 조금 다를 수 있습니다', 'margin-top:6px;color:var(--gold)');
+  const accts = [...(mine.acct ? [] : [['', '계좌를 골라 주세요']]), ...[...new Set([...acctList(), ...[...F.set.values()].map(s => s.acct)])].filter(a => a && a !== LEFT_OUT && a !== BARE).map(a => [a, a]), ...(hasBare() ? [[BARE, acctName(BARE)]] : []), ['+', '새 계좌 만들기…'], [LEFT_OUT, '이 부분은 넣지 않기']];
+  html += `<div class="check-btns"><select data-id="${esc(p.id)}" onchange="broker.act('acct',this)"${mine.acct ? '' : ' style="border-color:var(--gold);color:var(--gold)"'}>${opts(accts, mine.acct || '')}</select></div>`;
+  if (unsureDay(p)) {
+    const x = p.events.find(isTrade), raw = x && p.recs.find(r => r.at === x.at && r.kind === x.kind);
+    html += sub(`날짜 칸이 사고판 날인지 결제일인지 분명하지 않아 이렇게 읽었습니다${raw ? `. 예: ${shortDate(raw.day)}로 적힌 ${esc(x.name || x.ticker)} ${side(x.kind)} ${fmtQty(x.qty, x.market)} → ${shortDate(x.day)} 거래` : ''}`, 'margin-top:8px;color:var(--gold)') + lagPick(p);
+  }
+  return html;
+}
+// 표 하나: 읽은 결과, 계좌, 자세히
+function tableCard(x) {
+  const { t } = x, why = doubts(t), title = `<span style="word-break:break-all">📄 ${esc(x.file)}${x.sheet ? ` · ${esc(x.sheet)}` : ''}</span>`;
+  if (!isReady(x)) return card(`${sub(title)}<b>${t.type ? '읽은 내용이 맞는지 확인이 필요합니다' : '어떤 표인지 알아보지 못했습니다'}</b>${sub(`${esc([...(x.aiErr ? [x.aiErr] : []), ...why].join('. '))}. 칸의 뜻을 골라 주시면 다음부터는 묻지 않습니다.`)}${colsView(x)}`,
+    btn('다시 읽기', 'reread', x.id, '', true) + (t.type && t.good && !t.out.some(r => r.kind === '?' && r.qty > 0) ? btn('이대로 맞음', 'fine', x.id) : '') + btn('이 파일은 빼기', 'out', x.id), 'bk-warn');
+  const parts = F.parts.filter(p => p.x === x), T = t.type === 'trades' ? t.trades : [], miss = T.filter(r => !(r.qty > 0 && r.price > 0 && hasStock(r))), lost = [...miss, ...t.out.filter(r => r.kind === '?' && !miss.includes(r)), ...(t.junk || [])], n = (...k) => t.out.filter(r => k.includes(r.kind)).length;
+  const proof = t.type === 'trades' ? (t.raw ? `✓ 수량 × 단가 = 금액 ${t.checked}건 확인${t.checked < t.raw ? ` (${t.raw - t.checked}건은 다름)` : ''}` : '') + (t.leftOk && !t.leftBad ? `${t.raw ? '<br>' : ''}✓ 잔고 수량도 끊김 없이 이어집니다` : '') : t.checked ? `✓ 수량 × 단가 = 금액 ${t.checked}종목 확인` : '';
+  const rest = [['환전', n('fx')], ['입출금', n('cashin', 'cashout')], ['이자', n('interest')], ['수수료·세금', n('fee')], ['주식이 아닌 상품', n('other')]].filter(r => r[1]).map(([w, c]) => `${w} ${c}건`).join(' · ');
+  const taught = Object.entries((t.form && t.form.words) || {}).filter(([w]) => t.out.some(r => flat(r.word).includes(w))), dated = parts.filter(p => p.t.type === 'trades' && isUsed(p) && p.lags.length > 1 && p.sure);
+  const more = `${dated.map(p => sub(`${PART_KO[p.cls]} 날짜 칸을 이렇게 읽었습니다`) + lagPick(p)).join('')}${rest ? sub(`${rest}은 수량과 손익 계산에 쓰지 않습니다`, 'margin-top:8px') : ''}${lost.length ? sub(`넣지 않은 줄 ${lost.length}개`, 'margin-top:8px') + lost.slice(0, 12).map(r => sub(`· ${esc(r.cells.filter(v => v !== '').join(' | ').slice(0, 120))}`, 'word-break:break-all')).join('') : ''}${colsView(x)}`;
+  const body = (parts.length ? parts.map((p, i) => `<div${i ? ' style="border-top:1px solid var(--border);margin-top:10px;padding-top:10px"' : ''}>${partCard(p)}</div>`).join('') : `<b>매수·매도가 없는 표입니다</b>${sub(rest ? `${rest}은 수량과 손익 계산에 쓰지 않습니다` : '넣을 것이 없습니다')}`)
+    + (proof ? sub(proof, 'margin-top:8px;color:var(--up)') : '')
+    + (t.form ? sub(`${t.form.hand ? '골라 주신 칸으로 읽었습니다' : 'AI가 알려 준 칸의 뜻으로 읽고, 숫자는 다시 계산해 확인했습니다'}${taught.length ? `. 거래 종류: ${taught.map(([w, k]) => `${esc(w)} = ${KINDS_KO[k]}`).join(', ')}` : ''}`, 'margin-top:4px') : '')
+    + fold('t' + x.id, '자세히', more + `<div class="check-btns">${btn('칸을 고쳐 다시 읽기', 'reread', x.id)}${btn('이 파일은 빼기', 'out', x.id)}</div>`);
+  // 파일이 여럿이면 확인할 것이 없는 파일은 한 줄로 접는다
+  if (F.tables.length < 3 || !parts.length || parts.some(p => !p.acct || unsureDay(p))) return card(sub(title) + body);
+  return details('f' + x.id, 'check-item bk-file', `<summary><span>${parts.map(p => `<b>${partTitle(p)}</b> → ${p.acct === LEFT_OUT ? '넣지 않음' : esc(acctName(p.acct))}`).join('<br>')}${sub(title)}</span></summary>`, `<div style="margin-top:10px">${body}</div>`);
+}
+// 칸마다 뜻을 고르는 표
+function colsView(x) {
+  const { lay } = x.t;
+  if (!lay) return '';
+  const now = isReady(x) ? x.t.roles : hintRoles(lay, x.t.roles || lay.names.map(roleOf)), rows = lay.recs.filter(r => r.cells.filter(v => v !== '').length > 2).slice(0, 3), words = [...new Set(x.t.out.filter(r => r.kind === '?' && r.qty > 0).map(r => r.word))].slice(0, 12);
+  const same = { tday: 'date', oday: 'date' }, ids = new Set(ROLE_KO.map(r => r[0]));
+  return `<div class="bk-cols">${words.map(w => `<label><span>거래 종류 <b>${esc(w)}</b></span><select data-word="${esc(w)}">${opts([['', '골라 주세요'], ...Object.entries(KINDS_KO)], '')}</select></label>`).join('')}
+    <label><span>표의 종류</span><select data-type>${opts([['trades', '거래내역'], ['balance', '잔고 (가진 종목)']], x.t.type || 'trades')}</select></label>
+    ${lay.names.map((h, i) => { const v = rows.map(r => r.cells[i]).filter(c => c !== '' && c !== undefined).slice(0, 2).join(', '), r = same[now[i]] || now[i]; return h || v ? `<label><span><b>${esc(h || `${i + 1}번째 칸`)}</b><br><i>${esc(v.slice(0, 40))}</i></span><select data-col="${i}">${opts(ROLE_KO, ids.has(r) ? r : '')}</select></label>` : ''; }).join('')}</div>`;
+}
+
+// 거래 하나, 고치기 전 → 고친 뒤
+const at = (v, m) => `${fmtQty(v.qty, m)} @ ${fmtPx(v.price, m)}`;
+function fixText({ was, now, k: { market: m } }) {
+  const q = Math.abs(was.qty - now.qty) > QTY_EPS, p = !samePrice(was.price, now.price, m), d = was.day !== now.day ? `${shortDate(was.day)} → ${shortDate(now.day)}, ` : '';
+  return d + (q && p ? `${at(was, m)} → ${at(now, m)}` : q ? `${fmtQty(was.qty, m)} → ${at(now, m)}` : `${at(was, m)}${p ? ' → ' + fmtPx(now.price, m) : ''}`);
+}
+// 수량이 왜 그렇게 되는지: 파일 전 + 매수 − 매도 = 지금
+function sumText(k) {
+  if (!k || !k.file.length || !k.after) return '';
+  const q = kind => cleanQty(total(k.file.filter(x => x.kind === kind), x => x.qty)), n = v => fmtQty(Math.abs(v), k.market), b = q('buy'), s = q('sell'), m = cleanQty(total(k.file.filter(isMove), flowOf)), rest = cleanQty(k.after.qty - k.open.qty - b + s - m), sign = v => v > 0 ? ' + ' : ' − ';
+  return `파일 전 ${n(k.open.qty)}${b ? ` + 매수 ${n(b)}` : ''}${s ? ` − 매도 ${n(s)}` : ''}${m ? `${sign(m)}입고·분할 ${n(m)}` : ''}${rest ? `${sign(rest)}그 밖의 기록 ${n(rest)}` : ''} = ${n(k.after.qty)}`;
+}
+const editor = (k, qty) => `<div class="q-grid" style="margin:8px 0 0"><div><div class="q-cap">실제 수량</div><input class="q-box" type="text" inputmode="decimal" data-comma data-qty value="${fmtNum(qty)}"></div><div><div class="q-cap">평단 (비워도 됨)</div><input class="q-box" type="text" inputmode="decimal" data-comma data-avg></div></div><div class="check-btns">${btn('이대로', 'set', k.key, '', true)}${btn('닫기', 'edit', '')}</div>`;
+function stockRow(p, asks, told) {
+  const m = p.market, mine = told.some(a => a.k.key === p.key), open = F.edit === p.key && !asks.some(a => a.k.key === p.key), avg = p.after.qty > QTY_EPS && (!p.before.qty || Math.abs(p.before.avg / p.after.avg - 1) > AVG_GAP);
+  return `<div class="bk-stock"><button ${on('edit', p.key)}><span>${who(p)}${mine ? ' <span class="yr-sub">직접 정함</span>' : ''}</span><span class="bk-num">${qtyMoved(p) ? `${fmtQty(p.before.qty, m)} → <b>${fmtQty(p.after.qty, m)}</b>` : `<b>${fmtQty(p.after.qty, m)}</b> 그대로`}${avg ? `<br><small>평단 ${p.before.qty ? fmtPx(p.before.avg, m) + ' → ' : ''}${fmtPx(p.after.avg, m)}</small>` : ''}${fxMoved(p) ? `<br><small>매입환율 ${fmt(p.before.fx)} → ${fmt(p.after.fx)}</small>` : ''}</span></button>${open ? sub(sumText(F.res.keys.get(p.key))) + editor(p, p.after.qty) + (mine ? `<div class="check-btns">${btn('정한 수량 취소', 'unset', p.key)}</div>` : '') : ''}</div>`;
+}
+
+function checkView() {
+  let html = F.note ? `<div class="notice">${esc(F.note)}</div>` : '';
+  for (const b of F.bad) html += card(`<b style="word-break:break-all">${esc(b.file)}</b>${sub(esc(b.why))}`, '', 'bk-warn');
+  if (F.err) return html + card(`<b>${esc(F.err)}</b>`, btn('다시 시도', 'retry', '', '', true), 'bk-warn') + morePicker('다른 파일 고르기');
+  if (!F.tables.length) return html + picker('다른 파일 고르기', 'q-save');
+  const stop = blocks(), used = F.parts.filter(isUsed);
+  html += F.tables.map(tableCard).join('') + morePicker('+ 파일 더하기');
+  if (F.unknown.length) html += head('어느 종목인가요?', '파일에 이름만 적혀 있어 찾지 못한 종목입니다. 종목코드(국내 6자리)나 미국 티커를 적어 주세요. 다음부터는 기억합니다.') + F.unknown.map(u => card(`<b>${esc(u.name)}</b> <span class="yr-sub">거래 ${u.n}건${u.seen[0] ? ` · 단가 ${fmtPx(u.seen[0].price, u.cur === 'USD' ? 'US' : 'KR')}` : ''}</span>`,
+    `<input class="bk-in" type="text" placeholder="${u.cur === 'USD' ? '예: AAPL' : '예: 005930'}" autocapitalize="characters" autocomplete="off" onkeydown="if(event.key==='Enter')this.nextElementSibling.click()">` + btn('이 종목', 'name', u.id, '', true) + btn('넣지 않기', 'skip', u.id))).join('');
+  if (used.length) html += resultView();
+  const divs = used.flatMap(p => p.recs).filter(x => x.kind === 'div').length;
+  if (divs) html += `<div class="check-help" style="margin-top:14px">배당금 ${divs}건은 아직 파일에서 넣지 않습니다. 지금처럼 앱이 공시로 계산한 배당금을 씁니다.</div>`;
+  if (used.length && F.res.freed) html += `<div class="check-help" style="margin-top:14px">📌 기준점(${esc(shortDate(journalBaseline.date))} 확정)은 해제됩니다. 잠가 둔 기록까지 파일로 다시 계산하고, 파일에 없는 종목은 지금 수량을 그대로 둡니다.</div>`;
+  if (stop.length) html += `<div class="check-help" style="margin-top:16px;color:var(--gold)">${stop.map(s => `· ${esc(s)}`).join('<br>')}</div>`;
+  return html + `<button class="q-save" ${on('put')}${stop.length || !used.length ? ' disabled' : ''}>앱에 넣기</button><div class="check-help" style="text-align:center;margin-top:8px">넣은 뒤에도 바로 되돌릴 수 있습니다</div>`;
+}
+// 기록과 함께 지워지는 메모
+const memoOf = list => { const l = [...new Set(list)].filter(e => F.res.memos.has(e)); return l.length ? sub(`함께 지워지는 메모: ${esc(l.map(e => e.desc).join(' / ').slice(0, 200))}`, 'margin:-2px 0 6px;color:var(--gold)') : ''; };
+// 파일과 앱을 맞춰 본 결과
+function resultView() {
+  const { res } = F, moved = movedNow(), asks = openAsks(), told = res.asks.filter(a => a.answered), byDay = (a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0;
+  const n = (...how) => res.changes.filter(c => how.includes(c.how)).length, cut = res.gone.filter(g => !g.keep).length;
+  const blind = res.groups.some(g => g.events.length && !g.parts.some(p => p.t.leftOk > 0) && !F.parts.some(p => p.t.type === 'balance' && isUsed(p) && homeOf(p) === g.acct && p.cls === g.cls));   // 거래만 있고 잔고로는 확인하지 못한 계좌
+  let html = `<div class="yr-sum">${sub('파일과 앱을 맞춰 보니')}<div class="yr-big" style="font-family:var(--sans);font-size:20px">${moved.length ? `${moved.length}종목이 바뀝니다` : blind ? '거래가 모두 맞습니다' : '수량과 평단이 모두 맞습니다'}</div>${sub([`같은 기록 ${res.same}건`, n('new') && `새로 넣음 ${n('new')}건`, n('date', 'fix') && `고침 ${n('date', 'fix')}건`, cut && `지움 ${cut}건`].filter(Boolean).join(' · '))}${blind && !asks.length ? sub('<b>지금 잔고</b> 파일도 더하시면, 이 기간 전부터 틀려 있던 수량까지 찾습니다', 'margin-top:4px') : ''}</div>`;
+  const warn = (title, text, btns) => { html += card(`<b>${title}</b>${sub(text)}`, btns, 'bk-warn'); };
+
+  for (const { g, lost, all } of res.odd) warn(`'${esc(acctName(g.acct))}' 계좌의 파일이 맞나요?`, `이 기간에 앱에 적힌 ${all}건 가운데 ${lost}건이 파일에 없습니다. 다른 계좌의 파일이거나 일부만 조회한 파일이면 위에서 계좌를 바꾸거나 빼 주세요.`);
+  for (const [id, list] of groupBy(res.checks.filter(c => c.how === 'balance' && !c.typed && !(c.now.qty > 0)), c => c.k.acct + '|' + c.k.cls)) {
+    const all = pf.filter(s => (s.acct || '') + '|' + clsOf(s) === id).length;
+    if (list.length > 1 && list.length >= all * 0.4) warn(`잔고 파일에 없는 ${list.length}종목이 0주가 됩니다`, `${esc(list.slice(0, 6).map(c => c.k.name).join(', '))}${list.length > 6 ? ' 등' : ''}. '${esc(acctName(list[0].k.acct))}' 계좌의 전체 잔고가 맞는지 확인해 주세요.`);
+  }
+  for (const own of F.clash) warn(`'${esc(acctName(homeOf(own[0])))}' 계좌의 잔고 파일 ${own.length}개가 서로 다릅니다`, `${own.map(p => esc(p.x.file)).join(', ')}<br>어느 쪽이 맞는지 알 수 없어 잔고로는 맞추지 않았습니다. 맞는 파일 하나만 남기거나, 다른 날의 잔고이면 기준일을 고쳐 주세요.`);
+  const twice = F.parts.filter(p => p.t.type === 'balance' && isUsed(p)).flatMap(p => p.rows.filter(r => r.unsure));
+  if (twice.length) warn(`잔고 파일에 두 번 적힌 종목 ${twice.length}개`, `${twice.slice(0, 6).map(r => esc(r.name || r.ticker)).join(', ')}. 어느 줄이 맞는지 알 수 없어 이 종목은 잔고로 맞추지 않았습니다. 수량이 다르면 아래에서 직접 적어 주세요.`);
+  for (const h of F.holes) warn(`'${esc(acctName(h.g.acct))}' ${shortDate(h.from)} ~ ${shortDate(h.to)} 거래는 어느 파일에도 없습니다`, '그 기간은 앱에 적힌 기록을 그대로 씁니다. 빠진 거래가 있을 수 있으니, 그 기간까지 담아 받은 파일을 더하시면 더 정확합니다.');
+  if (F.far.length) warn(`단가가 그날 시세와 크게 다른 거래 ${F.far.length}건`, `${F.far.slice(0, 5).map(({ x, close }) => `${shortDate(x.day)} ${esc(x.name || x.ticker)}(${esc(x.ticker)}) ${fmtPx(x.price, x.market)}, 그날 종가 ${fmtPx(close, x.market)}`).join('<br>')}<br>종목이나 칸을 잘못 읽었을 수 있습니다. 그 뒤에 주식이 분할된 종목이면 괜찮습니다.`);
+  for (const w of res.warns) warn(`${esc(w.k.name)}: 판 수량이 ${fmtQty(w.need, w.k.market)} 많습니다`, '가지고 있던 것보다 많이 판 것으로 나옵니다. 빠진 매수가 있는지 확인해 주세요.');
+
+  // 물어볼 것
+  const reals = res.real.filter(r => r.typed && (r.to !== r.was || F.ans.real.has(r.id)));
+  if (asks.length || reals.length || F.edges.length || res.strays.length) html += head('확인해 주세요', asks.length ? `증권사 앱의 잔고를 보고 맞는 쪽을 눌러 주세요.${blind ? ' <b>지금 잔고</b> 파일을 더하시면 묻지 않고 맞춥니다.' : ''}` : '');
+  html += asks.map(a => {
+    const m = a.k.market, same = sameQty(a);
+    const why = [sumText(a.k), a.must ? '이 기간에 산 기록이 파일에 없어 앱의 기록을 지웁니다. 계좌나 종목을 잘못 적은 것이면 0주입니다' : a.why === 'gone' ? '앱에만 있던 기록을 지웠습니다' : a.why === 'twice' ? '앱의 뒷날짜 기록이 파일의 거래와 같은 것으로 보입니다' : ''].filter(Boolean).join('. ');
+    return card(`${who(a.k)} 지금 몇 ${['GOLD', 'SILVER'].includes(m) ? 'g' : '주'}인가요?${sub(why)}${F.edit === a.k.key ? editor(a.k, a.value) : ''}`,
+      (same ? '' : btn(`${fmtQty(a.value, m)} (파일로 계산)`, 'qty', a.k.key, a.value, true)) + btn(`${fmtQty(a.now, m)} (지금 앱)`, 'qty', a.k.key, a.now, same) + others(a).map(o => btn(fmtQty(o.qty, m), 'qty', a.k.key, o.qty)).join('') + btn('직접 입력', 'edit', a.k.key));
+  }).join('');
+  html += reals.map(r => {
+    const add = r.was + r.diff, now = r.pick !== 'diff' ? r.pick : add === r.sum ? 'file' : add === r.was ? 'keep' : 'diff', pick = (id, label) => btn(label, 'real', r.id, id, now === id);   // 고르기 전에도 지금 들어갈 값을 표시한다
+    return card(`<b>${esc(r.acct || '미지정')} ${yearWord(r)} 실현 수익금</b>${sub(`직접 적어 두신 ${won(r.was)}이 앱 기록의 합계와 다릅니다. 어느 쪽으로 할까요?`)}`,
+      pick('file', `파일로 계산한 ${won(r.sum)}${r.whole ? '' : ' (파일에 없는 기간은 앱 기록)'}`) + (add !== r.was && add !== r.sum ? pick('diff', `바뀐 만큼만 더해 ${won(add)}`) : '') + pick('keep', `그대로 ${won(r.was)}`));
+  }).join('');
+  const names = l => l.slice(0, 4).map(({ t, day }) => `${shortDate(day)} ${esc(t.name || t.ticker)} ${side(t.type)} ${fmtQty(t.qty, t.market)}`).join(', ') + (l.length > 4 ? ` 등 ${l.length}건` : '');
+  html += F.edges.map(({ g, parts, end, early, late }) => card(`<b>'${esc(acctName(g.acct))}' 앱에만 있는 기록 ${early.length + late.length}건</b>${sub(`${names([...early, ...late])}<br>파일에 조회기간이 적혀 있지 않아 그대로 둡니다. 그 기간까지 조회한 파일이면 지워야 맞습니다.`)}`,
+    (early.length ? btn(`${shortDate(parts[0].range[0].slice(0, 5) + '01-01')}부터 조회했음: ${early.length}건 지우기`, 'from', g.id) : '') + (late.length ? btn(`${shortDate(end)}까지 조회했음: ${late.length}건 지우기`, 'to', g.id) : '') + btn('그대로 두기', 'span', g.id))).join('');
+  if (res.strays.length) {
+    const rows = res.strays.map(s => `<label class="bk-line"><span><input type="checkbox"${s.on ? ' checked' : ''} onchange="broker.act('move',this)" data-id="${esc(s.id)}"> ${shortDate(s.day)} ${esc(s.c.k.name)} ${side(s.c.side)}<br>'${esc(s.acct || '미지정')}'의 기록</span><span>${at(s.c.now, s.c.k.market)}${s.on ? ' <em>지움</em>' : ''}</span></label>`).join('');
+    html += card(`<b>다른 계좌에 똑같이 적힌 거래 ${res.strays.length}건</b>${sub(`파일은 ${[...new Set(res.strays.map(s => `'${esc(acctName(s.c.k.acct))}'`))].join(', ')} 계좌입니다. 계좌를 잘못 골라 적은 기록이면 체크해서 지워 주세요. 두 계좌에서 똑같이 산 것이면 그대로 두세요.`)}${rows}`, res.strays.length > 2 ? btn(res.strays.every(s => s.on) ? '모두 체크 풀기' : '모두 체크', 'moves') : '');
+  }
+
+  const vague = vagueAsks().map(a => res.plan.positions.find(p => p.key === a.k.key)).filter(p => p && p.after.qty > QTY_EPS && !moved.includes(p));
+  if (vague.length) html += head('한번 봐 주세요', '기록만으로는 수량이 확실하지 않은 종목입니다. 증권사 앱과 다르면 눌러서 고쳐 주세요.') + vague.map(p => stockRow(p, asks, told)).join('');
+  // 바뀌는 종목
+  if (moved.length) html += fold('moved', `바뀌는 종목 ${moved.length}개`, '<div class="check-help">누르면 계산한 식이 나오고, 실제 수량과 평단을 직접 적을 수도 있습니다.</div>' + moved.map(p => stockRow(p, asks, told)).join(''), moved.length <= 12 || !asks.length);
+  html += told.filter(a => !moved.some(p => p.key === a.k.key)).map(a => card(`${who(a.k)} ${fmtQty(a.value, a.k.market)}로 정했습니다`, btn('바꾸기', 'unset', a.k.key))).join('');
+  const wons = res.real.filter(r => !r.typed && r.to !== r.was);
+  if (wons.length) html += head('실현 수익금') + wons.map(r => `<div class="yr-row"><span>${esc(r.acct || '미지정')} ${yearWord(r)}</span><b style="max-width:70%">${won(r.was)} → ${won(r.to)}</b></div>`).join('');
+  if (res.noAvg.length) html += fold('avg', `평단을 모르는 종목 ${res.noAvg.length}개`, '<div class="check-help">파일의 첫 거래 전에 가지고 있던 몫의 평단이 앱에도 파일에도 없어 그때 시세로 계산했습니다. 아시면 적어 주세요. 비워 두어도 수량은 맞습니다.</div>' + res.noAvg.map(a => card(`${who(a.k)} ${longDay(a.day)} 전에 갖고 있던 ${fmtQty(a.qty, a.k.market)}의 평단`,
+    `<input class="bk-in" type="text" inputmode="decimal" data-comma value="${a.answer ? fmtNum(a.value) : ''}" placeholder="시세 ${esc(fmtPx(a.value, a.k.market))}">` + btn('이 평단으로', 'avg', a.k.key))).join(''), res.noAvg.some(a => !a.answer) && res.noAvg.length < 6);
+
+  // 기록이 어떻게 바뀌는지
+  const line = c => `<div class="bk-line"><span>${shortDate(c.day)} ${esc(c.k.name || c.k.ticker)} ${side(c.side)}</span><span>${c.how === 'new' ? at(c.now, c.k.market) : fixText(c)}</span></div>`;
+  const by = (how, title, opened) => { const list = res.changes.filter(c => c.how === how).sort(byDay); return list.length ? fold(how, `${title} ${list.length}건`, list.slice(0, 300).map(line).join('') + (list.length > 300 ? sub(`… 나머지 ${list.length - 300}건`) : ''), opened) : ''; };
+  html += by('fix', '고치는 거래', true) + by('date', '날짜만 고치는 거래') + by('new', '새로 넣는 거래');
+  if (res.gone.length) html += fold('gone', `파일에 없는 앱 기록 ${res.gone.length}건`, '<div class="check-help">파일이 담은 기간인데 파일에는 없는 기록입니다. 체크한 것은 남깁니다.</div>' + [...res.gone].sort(byDay).map(g => `<label class="bk-line"><span><input type="checkbox"${g.keep ? ' checked' : ''} onchange="broker.act('keep',this)" data-id="${esc(JSON.stringify(g.ids))}" data-more="${g.lone || g.manual ? '-' : ''}"> ${shortDate(g.day)} ${esc(g.k.name || g.k.ticker)} ${side(g.side)}</span><span>${at(g.was, g.k.market)}${g.keep ? '' : ' <em>지움</em>'}</span></label>${memoOf(g.keep ? [] : g.list.map(x => x.e))}`).join(''), true);
+  const picked = res.hand.filter(h => h.pick).sort(byDay), undone = res.hand.filter(h => h.odd).sort(byDay);
+  if (picked.length) html += fold('hand', `직접 고치신 평단·환율 ${picked.length}건`, '<div class="check-help">직접 고쳐 두신 값은 그대로 둡니다. 체크를 풀면 파일로 계산한 값을 씁니다.</div>' + picked.map(h => `<label class="bk-line"><span><input type="checkbox"${h.on ? ' checked' : ''} onchange="broker.act('hand',this)" data-id="${esc(h.id)}"> ${shortDate(h.day)} ${esc(h.k.name || h.k.ticker)}</span><span>${[h.px && `평단 ${fmtPx(h.now.avg, h.k.market)} (파일로는 ${fmtPx(h.was.avg, h.k.market)})`, h.fx && `환율 ${fmt(h.now.fx)} (파일로는 ${fmt(h.was.fx)})`].filter(Boolean).join('<br>')}</span></label>`).join(''), true);
+  if (undone.length) html += fold('undone', `지우는 '수량 맞춤' 기록 ${undone.length}건`, '<div class="check-help">직접 맞춰 두신 수량이지만 그날의 수량이 파일로 계산한 것과 달라, 파일로 다시 계산하고 지웁니다.</div>' + undone.map(h => `<div class="bk-line"><span>${shortDate(h.day)} ${esc(h.k.name || h.k.ticker)}</span><span>${at({ qty: h.now.qty, price: h.now.avg }, h.k.market)}</span></div>${memoOf([h.e])}`).join(''), undone.some(h => res.memos.has(h.e)));
+  const WHY = { balance: '거래만으로는 잔고와 달라 잔고에 맞춥니다', hole: '파일에 빠진 거래가 있어 잔고 수량에 맞춥니다', start: '파일의 첫 거래 직전 수량으로 맞춥니다' };
+  const fixes = res.checks.filter(c => (WHY[c.how] || c.how === 'move') && !c.typed && Math.abs(c.was.qty - c.now.qty) > QTY_EPS);
+  if (fixes.length) html += fold('fixes', `거래가 아닌 수량 맞춤 ${fixes.length}건`, fixes.map(c => `<div class="bk-line"><span>${shortDate(c.day)} ${esc(c.k.name)}<br>${esc(c.how === 'move' ? (c.word || '입고·분할') + (c.guess ? ' (평단은 그때 시세로 어림했습니다)' : '') : WHY[c.how])}</span><span>${fmtQty(c.was.qty, c.k.market)} → ${fmtQty(c.now.qty, c.k.market)}</span></div>`).join(''));
+  if (res.idle.length) warn('쓰지 않은 잔고 파일', `${[...new Set(res.idle.map(b => longDay(b.asof)))].join(', ')} 잔고는 그 뒤의 거래내역이 함께 있어야 맞춰 볼 수 있습니다. 그날부터 지금까지의 거래내역을 같이 골라 주세요.`);
+  return html;
+}
+
+// ⑤ 누른 것
+async function act(name, el) {
+  if (!F || (savingEntry && name !== 'fold')) return;   // 넣거나 되돌리는 중에 누른 것은 받지 않는다 (끝나면 다시 그린다)
+  const { id = '', more = '' } = el.dataset, part = () => F.parts.find(p => p.id === id), table = () => F.tables.find(x => x.id === id), group = () => F.edges.find(x => x.g.id === id), again = () => { F.note = ''; plan(); draw(); };
+  if (name === 'fold') { F.more[el.open ? 'add' : 'delete'](id); F.more[el.open ? 'delete' : 'add']('-' + id); return; }
+  if (name === 'back') { if (leave()) { turn++; F = null; openJournalModal(); } return; }
+  if (name === 'again') { F = fresh(); draw(); return; }
+  if (name === 'undo') {
+    // 되돌린 뒤에는 넣기 전 화면으로 돌아가, 답을 고쳐 다시 넣을 수 있게 한다
+    const { prev } = F;
+    savingEntry = true;
+    el.disabled = true;
+    try { await undoLast(); } finally { savingEntry = false; }
+    const u = undoInfo();
+    if (u && u.redo && prev) { F = { ...prev, step: 'check' }; plan(); F.note = '넣기 전으로 되돌렸습니다. 답을 고쳐 다시 넣을 수 있습니다'; }
+    draw();
+    return;
+  }
+  if (name === 'file') { const files = [...el.files]; if (files.length) await take(files); return; }
+  if (name === 'retry') { F.asked.clear(); await match(++turn); return; }
+  if (name === 'put') { if (savingEntry) return; savingEntry = true; el.disabled = true; try { await put(); } finally { savingEntry = false; if (F && F.step === 'check') draw(); } return; }
+  if (name === 'acct') {
+    let to = el.value;
+    if (to === '+') { to = (prompt('새 계좌 이름을 적어 주세요 (예: 키움 금현물)') || '').trim(); if (!to || to === LEFT_OUT || to === BARE) { draw(); return; } }
+    setOf(part()).acct = to;
+    return again();
+  }
+  if (name === 'lag') { setOf(part()).lag = el.value === 'k' ? 'k' : +el.value; return again(); }
+  if (name === 'asof') { if (el.value) setOf(part()).asof = el.value; return again(); }
+  if (name === 'from') { const { parts } = group(); setOf(parts[0]).from = parts[0].range[0].slice(0, 5) + '01-01'; return again(); }
+  if (name === 'to') { const { parts, end } = group(); parts.forEach((p, i) => { setOf(p).to = parts[i + 1] ? parts[i + 1].range[0] : addDay(end, 1); setOf(p).from = setOf(p).from || p.range[0]; }); return again(); }
+  if (name === 'span') { for (const p of group().parts) setOf(p).span = true; return again(); }
+  if (name === 'out') { F.tables = F.tables.filter(x => x.id !== id); if (F.tables.length) plan(); else F = { ...fresh(), forms: F.forms, tried: F.tried }; draw(); return; }
+  if (name === 'fine') { table().fine = true; return match(++turn); }
+  if (name === 'reread') {
+    const x = table(), sig = signature(x.t.lay.names), box = el.closest('.check-item').querySelector('.bk-cols'), cols = {}, words = { ...(F.forms[sig] || {}).words }, keep = { date: ['tday', 'oday'] };
+    for (const s of box.querySelectorAll('[data-col]')) { const i = +s.dataset.col, had = (x.t.roles || [])[i] || roleOf(x.t.lay.names[i]); cols[i] = s.value === '' ? 'x' : (keep[s.value] || []).includes(had) ? had : s.value; }
+    for (const s of box.querySelectorAll('[data-word]')) if (s.value) words[flat(s.dataset.word)] = s.value;
+    F.forms[sig] = { cols, words, hand: true, type: box.querySelector('[data-type]').value };
+    for (const y of F.tables) if (y.t.lay && signature(y.t.lay.names) === sig) Object.assign(y, { t: understand(y.table, F.forms), fine: false, aiErr: '' });   // 같은 양식의 다른 파일도 함께
+    return match(++turn);
+  }
+  if (name === 'name') return pickName(el, id);
+  if (name === 'skip') { F.skip.add(id); return again(); }
+  if (name === 'qty') { F.ans.now.set(id, { qty: Math.max(0, +more), avg: 0 }); F.edit = ''; return again(); }
+  if (name === 'edit') { F.edit = F.edit === id ? '' : id; draw(); const q = F.edit && document.querySelector('#journal-content [data-qty]'); if (q) { q.focus(); q.select(); } return; }
+  if (name === 'set') {
+    const box = el.closest('.check-item, .bk-stock'), q = box.querySelector('[data-qty]').value.trim(), qty = commaVal(q);
+    if (q === '' || !(qty >= 0)) { alert('수량을 숫자로 적어 주세요.'); return; }
+    F.ans.now.set(id, { qty: cleanQty(qty), avg: commaVal(box.querySelector('[data-avg]').value) || 0 });
+    F.edit = '';
+    return again();
+  }
+  if (name === 'unset') { F.ans.now.delete(id); F.edit = ''; return again(); }
+  if (name === 'avg') { const v = commaVal(el.parentElement.querySelector('input').value); if (v > 0) F.ans.avg.set(id, { avg: v }); else F.ans.avg.delete(id); return again(); }
+  if (name === 'keep') { for (const i of JSON.parse(id)) F.ans.keep[(more === '-') === el.checked ? 'delete' : 'add'](more + i); return again(); }
+  if (name === 'hand') { F.ans.hand[el.checked ? 'delete' : 'add'](id); return again(); }
+  if (name === 'move') { F.ans.move[el.checked ? 'add' : 'delete'](id); return again(); }
+  if (name === 'moves') { const all = F.res.strays.every(s => s.on); for (const s of F.res.strays) F.ans.move[all ? 'delete' : 'add'](s.id); return again(); }
+  if (name === 'real') { F.ans.real.set(id, more); return again(); }
+}
+// 이름만 적힌 종목이 어느 종목인지 직접 적은 것. 그때의 시세와 단가가 맞는지 본다
+async function pickName(el, id) {
+  const me = turn, u = F.unknown.find(u => u.id === id), q = el.parentElement.querySelector('input').value.trim(), usd = u.cur === 'USD';
+  let hit = null;
+  if (!q) return;
+  el.disabled = true;
+  if (/^\d[0-9A-Za-z]{5}$/.test(q)) hit = { ticker: q.toUpperCase(), market: 'KR', name: u.name };
+  else if (/^[A-Za-z]{1,5}([./-][A-Za-z]{1,2})?$/.test(q)) hit = { ticker: q.toUpperCase().replace(/[/-]/, '.'), market: 'US', name: u.name };
+  else { const k = await resolveKrCode(q); if (k && k.exact) hit = { ticker: k.code, market: 'KR', name: k.name }; }
+  if (me !== turn) return;
+  if (!hit || (!u.free && (hit.market === 'US') !== usd)) { el.disabled = false; alert(usd ? '미국 주식의 티커를 적어 주세요 (예: AAPL)' : u.free ? '6자리 종목코드(예: 005930)나 미국 티커(예: AAPL)를 적어 주세요' : '6자리 종목코드나 정확한 종목명을 적어 주세요 (예: 005930)'); return; }
+  const h = (await histOf([hit], u.seen.map(s => s.day).filter(Boolean).sort()[0]))[hit.ticker + ':' + hit.market];
+  if (me !== turn) return;
+  if (!fitsPrice(u.seen, h) && !confirm(h && h.closes ? `${hit.ticker}의 그때 시세와 파일의 단가가 많이 다릅니다.\n그래도 '${u.name}'의 종목이 ${hit.ticker}인가요?` : `${hit.ticker}의 시세를 찾지 못했습니다. 코드가 맞나요?`)) { el.disabled = false; return; }
+  F.names.set(id, hit);
+  return match(++turn);
+}
+const leave = () => !F || F.step !== 'check' || !F.parts.length || confirm('파일을 앱에 넣지 않고 닫을까요?');
+const CSS = `.bk-warn { border-color: var(--gold); }
+.check-btns .bk-in { flex: 1 1 110px; min-width: 0; font: 600 14px var(--sans); padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border2); background: var(--bg2); color: var(--text); }
+.check-btns .bk-in::placeholder { font-weight: 400; color: var(--text3); }
+.check-btns select { max-width: 100%; }
+.bk-date { font: 400 12px var(--sans); padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border2); background: var(--bg2); color: var(--text); }
+.bk-line { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 12px; line-height: 1.5; color: var(--text2); }
+.bk-line > span:first-child { min-width: 0; }
+.bk-line > span:last-child { flex: none; max-width: 62%; text-align: right; font-variant-numeric: tabular-nums; }
+.bk-line em { color: var(--down); font-style: normal; font-weight: 600; }
+.bk-stock { border-top: 1px solid var(--border); padding: 4px 0; }
+.bk-stock > button { display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; padding: 7px 0; border: none; background: none; color: var(--text); font: 400 13px/1.5 var(--sans); text-align: left; cursor: pointer; }
+.bk-num { flex: none; max-width: 62%; text-align: right; font-size: 13px; color: var(--text2); font-variant-numeric: tabular-nums; }
+.bk-num b { color: var(--text); }
+.bk-num small { font-size: 11px; color: var(--text3); }
+.bk-file > summary { display: flex; justify-content: space-between; align-items: center; gap: 10px; cursor: pointer; list-style: none; font-size: 13px; line-height: 1.6; }
+.bk-file > summary::-webkit-details-marker { display: none; }
+.bk-file > summary::after { content: '▾'; color: var(--text3); }
+.bk-file[open] > summary::after { content: '▴'; }
+.bk-cols { margin: 10px 0; }
+.bk-cols label { display: grid; grid-template-columns: minmax(0, 1fr) 124px; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 12px; line-height: 1.4; }
+.bk-cols i { font-style: normal; font-size: 11px; color: var(--text3); word-break: break-all; }
+.bk-cols select { width: 100%; font: 400 12px var(--sans); padding: 7px 6px; border-radius: 8px; border: 1px solid var(--border2); background: var(--bg2); color: var(--text); }`;
+const VIEW = {
+  act, view, leave,
+  open() {
+    if (!document.getElementById('bk-css')) { const s = document.createElement('style'); s.id = 'bk-css'; s.textContent = CSS; document.head.appendChild(s); }
+    turn++; F = fresh(); journalView = 'files'; journalNotice = null; renderJournalContent();
+  },
+  closed() { turn++; F = null; },
+  state: () => F,
+};
+return { readBook, understand, doubts, captionOf, signature, calendar, pickLag, pickLags, lagKey, dateEvents, planFiles, partsOf, groupBy, clsOf, LAG_NAME, appNames, stockFor, question, learn, veil, askTable, findStocks, ...VIEW };
+})();

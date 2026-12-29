@@ -1343,12 +1343,14 @@ function openingOf(chain, cur) {
 }
 // 지금까지의 기록을 이어보며 '기록 없이' 수량·평단이 바뀐 구간(gap)을 찾는다
 function traceChain(chain, cur) {
-  const opening = openingOf(chain, cur);
+  const opening = openingOf(chain, cur), fixed = chain.length && journalBaseline && journalBaseline.holdings && journalBaseline.holdings[tradeKey(chain[0].t)];
+  const live = fixed ? chain.findIndex(x => !isBaselineLocked(x.e.id)) : -1;
   const run = plain => {
     const c = startAt(opening), gaps = new Map(), basis = new Map();
-    for (const { e, t } of chain) {
-      if (!plain && hasSnap(t)) {
-        const snap = snapOf(t);
+    for (const [i, { e, t }] of chain.entries()) {
+      // 기준점을 확정했으면 거기까지는 확정한 수량이 맞으므로, 기록만 따를 때에도 그 수량에서 이어 간다
+      const snap = plain && i === live ? fixed : hasSnap(t) && (!plain || (fixed && isBaselineLocked(e.id))) ? snapOf(t) : null;
+      if (snap) {
         if (!samePos(c.s, snap)) gaps.set(t, { from: c.s, to: snap });
         setPos(c, snap);
       }
@@ -1521,7 +1523,7 @@ const newPosId = () => Date.now().toString() + Math.random().toString(36).slice(
 const revivedId = typed => typed.known ? Date.parse(typed.date + 'T12:00:00+09:00') + newPosId().slice(-4) : 'r' + newPosId();
 // 기록 id = 저장 순서. 항상 기존 기록보다 뒤가 되도록 한다
 function newEntryId() {
-  const max = journalLog.reduce((m, e) => Math.max(m, Number(e.id) || 0, ...(e.trades || []).map(t => Number(t.seq) || 0)), 0);
+  const max = journalLog.reduce((m, e) => Math.max(m, Number(e.id) || 0, ...(e.trades || []).map(t => Number(t.seq) || 0)), ((journalBaseline && journalBaseline.entryIds) || []).reduce((m, id) => Math.max(m, Number(id) || 0), 0));   // (잠갔다가 지운 기록의 이름도 다시 쓰지 않는다)
   return String(Math.max(Date.now(), max + 1));
 }
 // 보유 목록의 한 종목을 주어진 상태로 맞춘다 (없으면 만들고, 0이면 없애고, 둘로 나뉘어 있으면 합친다)
@@ -1679,8 +1681,8 @@ function rejoin(join) {
 }
 // 기록 없이 직접 넣은 수량('종목 추가')에 이미 들어 있을 수 있는 거래의 마지막 날짜. 그런 수량이 없으면 null.
 // 넣은 날은 카드 id의 앞 13자리(만든 시각)로 알고, 카드가 없어지거나 합쳐져도 남도록 typedAt으로도 적어 둔다. 모르면 첫 기록의 날짜까지로 본다
-function typedUntil(key) {
-  const cur = heldState(key), chain = chainFor(key, journalLog), first = chain[0], card = holdingsOf(key)[0] || {};
+function typedUntil(key, chain = chainFor(key, journalLog)) {
+  const cur = heldState(key), first = chain[0], card = holdingsOf(key)[0] || {};
   const qty = (first ? openingOf(chain, cur) : cur).qty, made = Number(String(card.id).slice(0, 13));
   if (!(qty > 0)) return null;
   const mine = made > 1e12 && (!first || made < Number(first.t.seq || first.e.id)) ? localDay(new Date(made)) : '';
@@ -1762,9 +1764,9 @@ function writeUndo(u) {
   localStorage.removeItem('pf_undo');
   try { localStorage.setItem('pf_undo', JSON.stringify(u)); return true; } catch(e) { return false; }
 }
-// more = { daily: true = 일별 손익까지 통째로 바꾸는 작업(가져오기), 'year' = 새해의 일별 손익을 옮기는 작업(연말 정산), redo: 되돌리기 직전의 상태 }
+// more = { daily: true = 일별 손익까지 통째로 바꾸는 작업(가져오기), 'year' = 새해의 일별 손익을 옮기는 작업(연말 정산), adds: 새 기록을 만드는 작업(증권사 파일 넣기), redo: 되돌리기 직전의 상태 }
 const backupNow = (label, more) => ({ at: Date.now(), label, ...more, data: Object.fromEntries(Object.keys(STORE).map(k => [k, localStorage.getItem(k)])) });
-const keepUndo = async (label, daily) => writeUndo(backupNow(label, { daily })) || !!await confirmFresh('저장 공간이 부족해 되돌리기용 백업을 만들 수 없습니다.\n백업 없이 계속할까요?');
+const keepUndo = async (label, daily, more) => writeUndo(backupNow(label, { daily, ...more })) || !!await confirmFresh('저장 공간이 부족해 되돌리기용 백업을 만들 수 없습니다.\n백업 없이 계속할까요?');
 // 작업이 끝난 상태의 지문을 남긴다 — 그 뒤에 더 바뀐 것이 있는지 되돌릴 때 알려주기 위해
 function dataMark() {
   const s = JSON.stringify([pf.map(x => [x.acct, x.market, x.ticker, x.qty, x.avg, x.avgFx]), journalLog, yearAccounts, journalBaseline, ...(yearHistory.length ? [yearHistory] : []), ...(dividends.length + divOff.length ? [[...dividends, ...divOff].map(({ news, was, wasDate, unsure, ...d }) => d)] : [])]);
@@ -1784,12 +1786,12 @@ async function undoLast() {
   const u = undoInfo();
   if (!u) return;
   const had = new Set(JSON.parse(u.data.pf_journal || '[]').map(e => e.id));
-  const later = journalLog.filter(e => !had.has(e.id) && (e.trades || []).some(t => t.type !== 'adjust')).length;
+  const later = journalLog.filter(e => !had.has(e.id) && !(u.adds && e.file) && (e.trades || []).some(t => t.type !== 'adjust')).length;
   // 되돌릴 작업은 거래를 새로 만들지 않으므로(가져오기·다시 적용 제외), 새 거래가 있으면 그 사이 다른 창에서 넣은 것이다
   const more = u.mark === dataMark() && (u.daily || u.redo || !later) ? '' : `\n\n⚠️ 그 뒤에 바꾼 내용도 함께 되돌아갑니다 (${later ? `새로 입력한 거래 ${later}건, ` : ''}기록 수정, 종목 추가·편집, 계좌 금액${'pf_dividends' in u.data ? ', 배당금' : ''} 등).`;
   if (!await confirmFresh(`'${u.label}' ${u.redo ? '작업을 되돌리기 전' : '직전'} 상태로 돌아갈까요?${more}`)) return;
   const days = dailyPnl, settled = yearHistory, divs = dividends;
-  writeUndo(backupNow(u.label, { daily: u.daily, redo: !u.redo }));   // 되돌린 것을 다시 물릴 수 있게
+  writeUndo(backupNow(u.label, { daily: u.daily, adds: u.adds, redo: !u.redo }));   // 되돌린 것을 다시 물릴 수 있게
   const restore = () => {
     for (const k of Object.keys(STORE)) {
       if (k === 'pf_dividends' && !(k in u.data)) continue;   // 배당금을 넣을 수 없던 때의 백업이면 지금 배당금을 그대로 둔다
@@ -1802,8 +1804,8 @@ async function undoLast() {
   pullFromStorage();
   if (u.daily !== true) {
     // 일별 손익은 그 뒤에 쌓인 값을 그대로 두고, 되살아난 기록과의 연결만 잇는다
-    const links = new Map(dailyPnl.map(d => [d.date, d.journalId]));
-    dailyPnl = days.map(d => d.journalId || !links.get(d.date) ? d : { ...d, journalId: links.get(d.date) });
+    const links = new Map(dailyPnl.map(d => [d.date, d.journalId])), alive = new Set(journalLog.map(e => e.id));
+    dailyPnl = days.map(d => alive.has(d.journalId) || !links.get(d.date) ? d : { ...d, journalId: links.get(d.date) });
     moveDivs(divs, settled);
     if (u.daily === 'year') alignDaily(settled);
     saveDailyPnl();
@@ -2000,11 +2002,12 @@ const savedEve = (e, t, hours) => savedAt(e, t) > 1e12 && nyDate.format(savedAt(
 // 미국은 새벽에 사고판 것을 한국 날짜로 적으면 하루 뒤가 된다 → 적은 날의 장이 열리기 전(현지 새벽 4시 전)에 저장한 것이면 전날 장의 거래로 본다.
 // 토요일에 적은 것은 금요일 장의 것이고, 월요일 새벽에는 장이 없다
 const noNight = (e, t) => t.type !== 'adjust' && [1, 6].includes(new Date(e.date + 'T00:00:00Z').getUTCDay());
-const onEve = (e, t) => t.market === 'US' && (noNight(e, t) ? new Date(e.date + 'T00:00:00Z').getUTCDay() === 6 : savedEve(e, t, -4));
+// (t.eve = 어느 쪽인지 이미 정해진 거래. 증권사 파일로 넣은 것은 파일의 현지 날짜를 그대로 적는다)
+const onEve = (e, t) => t.market === 'US' && (t.eve !== undefined ? t.eve : noNight(e, t) ? new Date(e.date + 'T00:00:00Z').getUTCDay() === 6 : savedEve(e, t, -4));
 const sessionDay = (e, t) => onEve(e, t) ? dayBefore(e.date) : tradeDay(e, t);
 // 적은 날의 장과 그 전날 장 가운데 어느 쪽의 거래인지 저장한 시각으로도 가려지지 않는 것.
 // 주간거래가 열리기 전(현지 전날 저녁 8시 전)에 저장했으면 전날 장의 것이 분명하다
-const vagueDay = (e, t) => t.market === 'US' && t.type !== 'adjust' && !noNight(e, t) && !savedEve(e, t, 4);
+const vagueDay = (e, t) => t.market === 'US' && t.type !== 'adjust' && t.eve === undefined && !noNight(e, t) && !savedEve(e, t, 4);
 // 거래 금액(원). fx = 거래에 환율이 없을 때 쓸 값
 const wonOf = (t, fx) => (t.price || 0) * (t.qty || 0) * (t.market !== 'US' ? 1 : t.avgFx || (t.cost && t.cost.fx) || t.prevAvgFx || fx || 0);
 const settledTo = () => yearHistory.length ? yearEnd(yearHistory[yearHistory.length - 1].year) : '';
@@ -2866,8 +2869,8 @@ async function settleYear() {
   yr = { year: v.year, mode: 'done', just: v.mode === 'new' };
   afterSettle();
 }
-// 정산은 여러 값을 함께 바꾼다. 하나라도 저장되지 않으면(저장 공간 부족) 모두 처음으로 되돌리고 false
-function saveTogether(work) {
+// 여러 값을 함께 바꾸는 일(정산, 증권사 파일 넣기). 하나라도 저장되지 않으면(저장 공간 부족) 모두 처음으로 되돌리고 false
+function saveTogether(work, what = '정산을 저장하지') {
   const was = Object.keys(STORE).map(k => [k, localStorage.getItem(k)]), fails = storeFails;
   storeFailedAt = Date.now();   // (실패는 아래에서 한 번만 알린다)
   work();
@@ -2881,7 +2884,7 @@ function saveTogether(work) {
   pullFromStorage();
   render();
   renderSettle();
-  alert('저장 공간이 부족해 정산을 저장하지 못했습니다. 모든 값을 처음 그대로 되돌려 놓았습니다.\n💾 내보내기로 백업한 뒤 알려 주세요.');
+  alert(`저장 공간이 부족해 ${what} 못했습니다. 모든 값을 처음 그대로 되돌려 놓았습니다.\n💾 내보내기로 백업한 뒤 알려 주세요.`);
   return false;
 }
 async function undoYear() {
@@ -4214,7 +4217,7 @@ function onAcctSelectChange(prefix) {
   if (sel.value === '__NEW__') {
     inp.style.display = '';
     inp.value = '';
-    setTimeout(() => inp.focus(), 50);
+    focusSoon(() => inp, 50);
   } else if (sel.value === '__KEEP__') {
     // 사용자가 미리 입력한 값 유지 — 직접 편집하려면 입력창 노출
     inp.style.display = '';
@@ -4252,7 +4255,12 @@ function openAddModal() {
   document.getElementById('add-err').textContent = '';
   document.getElementById('name-hint').textContent = '';
   document.getElementById('add-modal').classList.add('open');
-  setTimeout(() => document.getElementById('f-tick').focus(), 300);
+  focusSoon(() => document.getElementById('f-tick'), 300);
+}
+// 잠시 뒤 그 칸에 초점을 준다. 그 사이 다른 칸을 누르고 적기 시작했으면 가만히 둔다 (적던 숫자가 엉뚱한 칸으로 가지 않게)
+function focusSoon(find, ms) {
+  const was = document.activeElement;
+  setTimeout(() => { const el = document.activeElement === was && find(); if (el) el.focus(); }, ms);
 }
 function closeAddModal() { document.getElementById('add-modal').classList.remove('open'); }
 
@@ -5066,7 +5074,7 @@ function openChartZoom() {
 function closeChartZoom() { document.getElementById('chart-zoom-modal').classList.remove('open'); }
 
 // ── 포트폴리오 일지 모달 ──
-let journalView = 'list'; // 'list' | 'trade' | 'check'
+let journalView = 'list'; // 'list' | 'trade' | 'check' | 'files'
 let journalTrades = []; // 거래 입력 중 임시 데이터 (밑줄로 시작하는 값은 화면용이라 저장하지 않음)
 let journalEditing = null; // 수정 중인 entry {id, title, desc, date, time, originalEntry} 또는 null
 let journalNotice = null; // 방금 한 저장·삭제의 결과 [문장, ...] — 목록 맨 위에 보여준다
@@ -5104,6 +5112,7 @@ function openJournalModal() {
   renderJournalContent();
 }
 function closeJournalModal() {
+  if (journalView === 'files') broker.closed();
   resetTradeForm();
   document.getElementById('journal-modal').classList.remove('open');
 }
@@ -5112,13 +5121,22 @@ function dismissJournalModal() {
   if (savingEntry || !leaveForm()) return;
   closeJournalModal();
 }
-const leaveForm = () => journalView !== 'trade' || formState() === formStart || (quick && !(journalTrades[0].qty > 0)) || confirm('입력한 내용을 저장하지 않고 닫을까요?');
+const leaveForm = () => journalView === 'files' ? broker.leave() : journalView !== 'trade' || formState() === formStart || (quick && !(journalTrades[0].qty > 0)) || confirm('입력한 내용을 저장하지 않고 닫을까요?');
+
+// 증권사 파일 넣기 (broker.js) — 처음 누를 때 불러온다
+let brokerJs = null;
+async function openFiles() {
+  brokerJs = brokerJs || new Promise((ok, fail) => { const s = document.createElement('script'); s.src = 'broker.js'; s.onload = ok; s.onerror = () => { s.remove(); fail(new Error('load')); }; document.head.appendChild(s); });
+  try { await brokerJs; } catch(e) { brokerJs = null; alert('파일 넣기 화면을 불러오지 못했습니다. 네트워크를 확인하고 다시 눌러 주세요.'); return; }
+  if (document.getElementById('journal-modal').classList.contains('open') && journalView === 'list') broker.open();
+}
 
 function renderJournalContent() {
   const el = document.getElementById('journal-content');
   if (!el) return;
   if (journalView === 'trade') { renderTradeInput(el); return; }
   if (journalView === 'check') { renderCheckView(el); return; }
+  if (journalView === 'files') { broker.view(el); return; }
 
   // ── 일지 목록 뷰 ──
   let html = '<div class="modal-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px">';
@@ -5130,6 +5148,7 @@ function renderJournalContent() {
   html += '</div>';
   html += '</div>';
   html += noticeHtml();
+  html += '<button onclick="openFiles()" style="width:100%;margin-bottom:16px;padding:11px;border-radius:10px;border:1px solid var(--border2);background:var(--bg3);color:var(--text);font:600 13px var(--sans);cursor:pointer">📄 증권사 파일로 넣기 (엑셀·CSV)</button>';
 
   // 금년손익 추이 차트 (3개월 기본, 초과 데이터는 좌우 스크롤, 거래총액 2000만원+ 일자만 화살표)
   const dailyAgg = getDailyTradeAgg();
@@ -5645,10 +5664,9 @@ function addNewStockTrade() {
   journalTrades.push({ acct: soleAcct(), ticker: '', market: '', name: '', type: 'buy', qty: 0, price: 0, avgFx: 0, isNew: true });
   refreshTradeRows();
   // 새로 추가된 행의 ticker input에 포커스
-  setTimeout(() => {
+  focusSoon(() => {
     const list = document.getElementById('j-trades-list');
-    const input = list && list.lastElementChild && list.lastElementChild.querySelector('input[data-role="ticker"]');
-    if (input) input.focus();
+    return list && list.lastElementChild && list.lastElementChild.querySelector('input[data-role="ticker"]');
   }, 50);
 }
 
@@ -6286,7 +6304,7 @@ function generateJournalTitle(trades) {
 // '기록만' 같은 표시는 그 날짜·계좌·종목에 대한 답이다. 셋 중 하나라도 바꾼 행에는 쓰지 않고, 되돌리면 다시 쓴다
 const rowSpot = t => formDate() + '|' + tradeKey(t);
 const rowMarks = t => [t._ans, t._orig].find(m => m && m.at === rowSpot(t)) || {};
-const MARKS = ['noEffect', 'noPnl', 'inAdj', 'after', 'seq'];
+const MARKS = ['noEffect', 'noPnl', 'inAdj', 'after', 'seq', 'eve', 'fee', 'tax', 'lump'];
 const pickMarks = m => Object.fromEntries(MARKS.filter(k => m[k] !== undefined).map(k => [k, m[k]]));
 // 입력 행 → 저장할 거래. _i는 화면의 몇 번째 행인지 (저장 직전에 지운다)
 function formEntry(rows) {
@@ -6299,7 +6317,8 @@ function formEntry(rows) {
     if (t._goneAcct !== undefined && t._goneAcct === o.acct) o.okGone = true;   // '이제 없는 계좌'라고 답한 기록
     return o;
   });
-  return { id: journalEditing ? journalEditing.id : newEntryId(), date: formDate(), trades };
+  const file = journalEditing && journalEditing.originalEntry.file;   // 증권사 파일로 넣은 기록인지 (파일이 담은 기간)
+  return { id: journalEditing ? journalEditing.id : newEntryId(), date: formDate(), trades, ...(file && { file }) };
 }
 // 기록을 추가하거나 바꿨을 때의 결과. 체결내역이 최신순이면 매도가 매수보다 위에 있으므로,
 // 적힌 순서로 매도가 보유보다 많아지면 그 종목은 매수를 먼저 계산해 본다
@@ -6323,6 +6342,8 @@ function entryWarnings(plan) {
     if (e.id === plan.entry.id || e.date !== date) continue;
     for (const t of (e.trades || [])) if (t.type !== 'adjust') saved.set(sig(t, date), [...(saved.get(sig(t, date)) || []), t]);
   }
+  // 증권사 파일로 이미 넣은 기간의 거래를 또 적는 것
+  const filed = t => journalEditing ? null : journalLog.find(e => e.file && date >= e.file[0] && date <= e.file[1] && (e.trades || []).some(x => (x.acct || '') === t.acct && x.market === t.market));
   // 따로 불러온 스크린샷에 겹쳐 찍힌 같은 체결 (한 화면 안의 똑같은 체결은 나눠 체결된 것일 수 있어 그대로 둔다)
   const again = new Set(), seen = new Map();
   for (const t of [...plan.entry.trades].sort((a, b) => a._i - b._i)) {
@@ -6344,6 +6365,8 @@ function entryWarnings(plan) {
     const twin = (saved.get(sig(t, date)) || []).shift();
     if (twin) warn('dup', `같은 날 같은 거래가 이미 저장돼 있습니다${twin.acct ? ` (${twin.acct})` : ''}`);
     else if (again.has(t)) warn('dup', '앞에서 넣은 것과 똑같은 거래입니다. 스크린샷이 겹쳐 찍힌 것인지 확인해 주세요');
+    const by = !twin && filed(t);
+    if (by) warn('file', `${shortDate(by.file[0])}~${shortDate(by.file[1])}의 거래는 증권사 파일로 이미 넣었는데, 이 거래는 그 파일에 없었습니다. 날짜와 계좌가 맞는지 확인해 주세요`);
     if (row._shot) {
       const h = held || pf.find(s => stockKey(s) === stockKey(t)), p = h && px[h.id];
       const cur = p ? (h.market === 'US' ? p.priceLocal : p.priceKrw) : 0;
