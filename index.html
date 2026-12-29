@@ -755,7 +755,7 @@ input[data-ya]::placeholder { font-size: 11px; }
     <div class="form-grid">
       <input type="hidden" id="f-mkt" value="KR" />
       <div class="ff form-full">
-        <label class="fl">종목코드 / 티커 <span style="font-weight:400;font-size:10px;color:var(--text3)">숫자=한국 · 영문=미국 · GOLD · SILVER · 한글=수기</span></label>
+        <label class="fl">종목코드 / 티커 <span style="font-weight:400;font-size:10px;color:var(--text3)">숫자=한국 · 영문=미국 · GOLD=금현물 · SILVER=은 · 한글=수기</span></label>
         <input id="f-tick" type="text" placeholder="000660 / AAPL / GOLD / XAG" autocomplete="off" autocapitalize="characters" lang="en" inputmode="latin" onblur="lookupName()" onkeydown="if(event.key==='Enter'){event.preventDefault();lookupName();document.getElementById('f-avg').focus();}" tabindex="1" />
       </div>
       <div class="ff">
@@ -1119,6 +1119,8 @@ const fmtQty = (q, m) => fmtNum(cleanQty(q)) + unitOf(m);
 const fmtPx = (v, m) => m === 'US' ? '$' + (+v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : fmt(v || 0) + '원';
 const stockLabel = p => (p.name || p.ticker) + (p.acct ? `(${p.acct})` : '');
 
+// 금·은 현물로 저장된 기록의 코드. (예전에는 'GLD'라고 적어도 금현물로 저장했다. 지금은 미국의 금 ETF로 본다)
+const metalOf = t => /^(GOLD|GLD|XAU)$/i.test(t) ? 'GOLD' : /^(SILVER|XAG)$/i.test(t) ? 'SILVER' : '';
 // 같은 종목은 항상 같은 코드로 ('5930' → '005930', 'XAU' → 'GOLD'). 미국 티커는 그대로 둔다 (금 ETF 'GLD'는 금현물이 아니다)
 const canonCache = new Map();
 function canonTicker(ticker, market) {
@@ -1126,15 +1128,14 @@ function canonTicker(ticker, market) {
   if (market === 'US') return t;
   let c = canonCache.get(t);
   if (c === undefined) {
-    const m = detectMarket(t);
-    c = m === 'KR' ? t.padStart(6, '0') : (m === 'GOLD' || m === 'SILVER') ? m : t;
+    c = metalOf(t) || (detectMarket(t) === 'KR' ? t.padStart(6, '0') : t);
     canonCache.set(t, c);
   }
   return c;
 }
 const posKey = (acct, ticker, market) => {
   const t = canonTicker(ticker, market).replace(/\s+/g, '');
-  return (acct || '') + '|' + (market === 'US' && /^(GOLD|SILVER)$/.test(detectMarket(t)) ? 'US:' : '') + t;
+  return (acct || '') + '|' + (market === 'US' && metalOf(t) ? 'US:' : '') + t;
 };
 const tradeKey = t => posKey(t.acct, t.ticker, t.market);
 const holdingsOf = key => pf.filter(s => tradeKey(s) === key);
@@ -3920,8 +3921,7 @@ function renderSummary() {
 
 // ── 종목명 자동조회 ──
 function detectMarket(tick) {
-  if (/^(GOLD|GLD|XAU)$/i.test(tick)) return 'GOLD';
-  if (/^(SILVER|XAG)$/i.test(tick)) return 'SILVER';
+  if (metalOf(tick) && !/^GLD$/i.test(tick)) return metalOf(tick);
   if (/^\d{1,6}$/.test(tick)) return 'KR';
   if (/[가-힣]/.test(tick)) return 'MANUAL';
   return 'US';
@@ -4005,8 +4005,8 @@ async function lookupName() {
 
 // ── 종목 추가/삭제 ──
 async function addStock() {
-  const tick = canonTicker(document.getElementById('f-tick').value);
-  const mkt = detectMarket(tick);
+  const mkt = detectMarket(document.getElementById('f-tick').value.trim());
+  const tick = canonTicker(document.getElementById('f-tick').value, mkt);
   document.getElementById('f-mkt').value = mkt;
   const name = document.getElementById('f-name').value.trim() || tick;
   const avg = commaVal(document.getElementById('f-avg'));
@@ -6078,19 +6078,21 @@ async function importTradesFromImage(input) {
 // 스크린샷에서 읽은 거래 한 건 → 입력 행. 보유 종목은 이름(없으면 코드)으로 찾고, 같은 종목이 여러 계좌에 있으면 acct의 것을 쓴다.
 // 이름이 같아도 국내 스크린샷은 원화 종목, 미국 스크린샷은 달러 종목하고만 맞춘다
 function tradeFromShot(x, type, acct) {
-  const name = String(x.name || '').trim(), code = canonTicker(x.ticker, type);
+  // '금 99.99_1Kg' 같은 한국거래소의 금만 금현물이고, 'GLD'는 미국의 금 ETF다
+  const name = String(x.name || '').trim(), gold = type !== 'US' && /^(krx\s*)?(미니\s*)?금[\s_-]*(현물|지금|99[.,]?99)/i.test(name) && !/ET[FN]|선물/i.test(name), code = gold ? 'GOLD' : canonTicker(x.ticker, type || (/^GLD$/i.test(x.ticker) ? 'US' : ''));
   const t = { acct, ticker: '', market: '', name, type: x.action === 'sell' ? 'sell' : 'buy', qty: cleanQty(Number(x.qty)), price: Number(x.price) || 0, avgFx: 0, _shot: true, _shotName: name, _amount: Number(x.amount) || 0 };
   const mine = pf.filter(s => !type || (type === 'US') === (s.market === 'US'));
-  let same = mine.filter(s => name && normName(s.name) === normName(name));
+  let same = mine.filter(s => name && normName(s.name) === normName(name) && (gold || s.market !== 'GOLD'));
   if (!same.length && code) same = mine.filter(s => canonTicker(s.ticker, s.market) === code);
   const held = same.find(s => (s.acct || '') === acct) || same[0];
   if (held) {
     Object.assign(t, { ticker: held.ticker, market: held.market, name: held.name });
     const accts = new Set(same.map(s => s.acct || ''));
-    if (!acct) { t.acct = accts.size === 1 ? held.acct || '' : ''; t._askAcct = accts.size > 1; }
+    if (!acct || (gold && !same.some(s => (s.acct || '') === acct))) { t.acct = accts.size === 1 ? held.acct || '' : ''; t._askAcct = accts.size > 1; }   // 금현물은 같은 증권사라도 계좌가 따로다
     return t;
   }
   t.isNew = true;
+  if (gold) return Object.assign(t, { ticker: 'GOLD', market: 'GOLD', name: '금현물(XAU)' });
   t._us = type === 'US' || (!type && usLike(code));
   t._kr = type === 'KR' || (!t._us && (/[가-힣]/.test(name) || /^\d{1,6}$/.test(code)));
   // 국내 종목은 이름으로 코드를 찾는다 (읽어낸 코드는 추측일 수 있음). 미국 종목은 티커가 있어야 한다
