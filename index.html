@@ -1099,6 +1099,7 @@ function applyNames(names) {
 //                               ('adjust' 직접 맞춘 수량 / 'base' 기준점 / 'open' 종목 추가로 넣은 수량에 포함)
 //   inAdj                     : noEffect가 'adjust'일 때 그 거래가 들어 있던 '수량 맞춤' 기록의 id
 //   noPnl                     : 확정한 실현손익에도 이미 들어 있는 거래 (기준점 이전)
+//   back/backIn/backPx        : ('adjust') 이 맞춤 때문에 시작 손익에서 함께 옮긴 금액(원), 그 금액이 들어 있는 정산한 해, 그때의 1주 시세(원) (sumBacks·fixBacks 참고)
 //   after                     : 같은 날 보유보다 많이 판 매도가 먼저 저장돼 있을 때, 이 매수보다 먼저 판 매도들의 이름(tidOf). [] = 모두 이 매수 뒤에 판 것
 //   seq                       : 이미 저장된 기록에 나중에 더한 거래의 저장 순서 (없으면 기록 id가 저장 순서)
 //   tid                       : 고친 기록의 거래에 붙는 이름. 줄을 지우거나 순서가 바뀌어도 after가 같은 거래를 가리키도록
@@ -1471,6 +1472,7 @@ function planKey(plan, key, sample, changedId, isNewEntry) {
       } else if (hasSnap(o)) setCost(t, o.cost || { avg: o.prevAvg, fx: o.prevAvgFx || 0 });
     });
   }
+  fixBacks(oldChain, newChain);
   const acct = sample.acct || '';
   for (const [chain, sign] of [[newChain, 1], [oldChain, -1]]) {
     for (const { e, t } of chain) if (t.type === 'sell' && t.realized) tally(plan, acct, tradeDay(e, t), sign * t.realized);
@@ -1552,16 +1554,63 @@ function tally(plan, acct, date, diff) {
 }
 function applyPlan(plan) {
   for (const p of plan.positions) divKeys.add(p.key);
+  const backs = sumBacks(journalLog);
   withYears(() => withStarts(() => {
     journalLog = plan.log;
     for (const p of plan.positions) setHolding(p, p.after);
     const isUS = acct => plan.positions.some(p => p.acct === acct && p.market === 'US');
     for (const [acct, diff] of Object.entries(plan.realized)) addRealized(acct, diff, isUS(acct));
     for (const [year, sums] of Object.entries(plan.closed || {})) for (const [acct, diff] of Object.entries(sums)) addRealized(acct, diff, isUS(acct), yearEnd(year));
+    moveBacks(backs, sumBacks(journalLog));
   }));
   save();
   saveJournal();
   syncYearAccounts();
+}
+// 잔고에 맞춰 평단이나 수량을 고치면 원가가 달라지지만, 사고판 것이 아니므로 번 돈은 그대로다. 그래서 달라진 만큼을 시작 손익('작년말 평가손익')에서도
+// 옮겨 금년 손익을 그대로 두고, 옮긴 금액을 그 기록에 back으로 적어 둔다. 기록을 지우거나 고치면 그만큼 되돌린다. backIn = 그 금액이 들어 있는 정산한 해 (없으면 올해)
+function sumBacks(log) {
+  const sums = new Map();
+  for (const e of log) for (const t of (e.trades || [])) if (t.back) { const id = (t.backIn || '') + '|' + (t.acct || ''); sums.set(id, (sums.get(id) || 0) + t.back); }
+  return sums;
+}
+const backDiffs = (was, now) => [...new Set([...was.keys(), ...now.keys()])].map(id => ({ year: +id.split('|')[0] || 0, acct: id.slice(id.indexOf('|') + 1), diff: (now.get(id) || 0) - (was.get(id) || 0) })).filter(x => x.diff);
+function moveBacks(was, now) {
+  for (const { year, acct, diff } of backDiffs(was, now)) {
+    const Y = year && yearHistory.find(y => y.year === year), a = Y && Y.skipped ? null : (Y ? Y.accts : yearAccounts).find(a => (a.name || '') === acct);
+    if (!a) continue;
+    if (Y) a.prevPnl = (a.prevPnl || 0) + diff; else a.yearEndPnl = (a.yearEndPnl || 0) + diff;
+    if (a.fromWas) a.fromWas.yearEndPnl = (a.fromWas.yearEndPnl || 0) + diff;   // 기준일을 1월 1일로 되돌릴 때 쓸 값
+  }
+}
+// 시세로 나간 것으로 보고 금액을 옮겨 둔 주식(back)의 매도 기록이 나중에 들어오거나 그 앞의 기록이 바뀌면, 그 몫은 실현손익으로 세므로 옮겨 둔 금액도 그만큼 고친다
+// (맞춤으로 늘어난 수량 by와 원가 cost에는 그 맞춤에 이미 들어 있다고 표시한 거래도 넣어 센다. 한 주의 시세 one은 적어 둔 금액에서 거꾸로 알고, 수량이 다 맞아 알 수 없게 될 때만 backPx로 적어 둔다)
+function fixBacks(was, now) {
+  const olds = new Map(was.filter(x => x.t.back || x.t.backPx).map(x => [tidOf(x.e, x.t), x]));
+  const gap = ({ e, t }, chain) => {
+    const won = (qty, avg, fx) => qty * avg * (t.market === 'US' ? fx || usdkrw : 1), w = snapOf(t), x = { by: t.qty - w.qty, cost: won(t.qty, t.price, t.avgFx) - won(w.qty, w.avg, w.fx) };
+    for (const { t: d } of chain) if (d.noEffect === 'adjust' && d.inAdj === e.id) {
+      const c = d.type === 'sell' ? d.cost || { avg: d.prevAvg || 0, fx: d.prevAvgFx } : { avg: d.price, fx: d.avgFx }, n = d.type === 'sell' ? d.qty : -d.qty;
+      x.by += n;
+      x.cost += won(n, c.avg, c.fx);
+    }
+    return x;
+  };
+  for (const x of now) {
+    const o = (x.t.back || x.t.backPx) && olds.get(tidOf(x.e, x.t));
+    if (!o) continue;
+    const a = gap(o, was), b = gap(x, now), even = Math.abs(b.by) < QTY_EPS, one = Math.abs(a.by) > QTY_EPS ? ((o.t.back || 0) + a.cost) / a.by : o.t.backPx || 0;
+    if (Math.abs(a.by - b.by) < QTY_EPS && Math.abs(a.cost - b.cost) < 1 || !one && !even) continue;
+    x.t.back = Math.round((even ? 0 : b.by * one) - b.cost);
+    if (even && one) x.t.backPx = one; else delete x.t.backPx;
+  }
+}
+// 산 가격을 몰라 작년 말 종가로 시작한 종목(t.guess)의 평단을 직접 고칠 때 함께 옮길 금액. 산 가격을 이제 안 것이지 번 돈이 달라진 것이 아니다
+function blindBack(s, was, now) {
+  const set = chainFor(tradeKey(s), journalLog).filter(({ t }) => t.type === 'adjust' && t.move === undefined).pop();
+  if (!set || !set.t.start || !set.t.guess) return {};
+  const worth = st => st.qty * st.avg * (s.market === 'US' ? st.fx || usdkrw : 1), p = px[s.id], by = cleanQty(now.qty - was.qty), back = Math.round(by * (p ? p.priceKrw : worth(now) / now.qty) - worth(now) + worth(was));
+  return back ? { back } : {};
 }
 // 변경 결과를 한 줄씩 — 저장·삭제 전후에 보여준다
 function describePlan(plan) {
@@ -1575,6 +1624,7 @@ function describePlan(plan) {
   for (const f of plan.filled) lines.push(`${stockLabel(f.t)} 매수 ${fmtQty(f.qty, f.t.market)}는 ${shortDate(f.date)}에 이미 판 주식으로 계산했습니다`);
   for (const [acct, d] of Object.entries(plan.realized)) if (d) lines.push(`금년 실현손익${acct ? `(${acct})` : ''} ${fmtSign(d)}원`);
   for (const [year, sums] of Object.entries(plan.closed || {})) for (const [acct, d] of Object.entries(sums)) if (d) lines.push(`${year}년 실현손익${acct ? `(${acct})` : ''} ${fmtSign(d)}원 (금년 손익에는 더하지 않습니다)`);
+  for (const { year, acct, diff } of backDiffs(sumBacks(journalLog), sumBacks(plan.log))) lines.push(`${year ? `${year}년 ` : ''}시작 손익액${acct ? `(${acct})` : ''} ${fmtSign(diff)}원 (평단을 맞출 때 함께 옮긴 금액을 되돌립니다)`);
   for (const [acct, d] of Object.entries(plan.before || {})) if (Math.round(d)) {
     const from = [null, ...yearHistory].map(Y => fromOf(acct, Y)).find(Boolean) || `${yearOf(bookStarts()[0]) + 1}-01-01`;
     lines.push(`${acct ? `'${acct}' 계좌의 ` : ''}기준일(${fromDay(from)}) 앞의 매도라 실현손익 ${fmtSign(d)}원은 금년 손익에 더하지 않습니다`);
@@ -1604,9 +1654,10 @@ const hasRecords = key => countRecords(key) > 0 || !!(journalBaseline && journal
 function moveTrades(from, to) {
   const dest = posKey(to.acct, to.ticker, to.market), acct = to.acct || '';
   if (from === dest) return;
-  const early = countsEarly(from.slice(0, from.indexOf('|')));
+  const early = countsEarly(from.slice(0, from.indexOf('|'))), backs = sumBacks(journalLog);
   for (const e of journalLog) for (const t of (e.trades || [])) {
     if (tradeKey(t) !== from) continue;
+    if (t.back) { const Y = t.backIn && yearHistory.find(y => y.year === t.backIn); if (!Y) yearAcct(acct, to.market === 'US'); else if (!Y.skipped) acctIn(Y, acct); }
     if (t.type === 'sell' && t.realized && (t.acct || '') !== acct && !isBaselineLocked(e.id)) {
       const day = tradeDay(e, t);
       addRealized(t.acct || '', -t.realized, to.market === 'US', bookDay(day, t.acct || '', early));
@@ -1614,6 +1665,7 @@ function moveTrades(from, to) {
     }
     Object.assign(t, { acct, ticker: to.ticker, market: to.market });
   }
+  moveBacks(backs, sumBacks(journalLog));
   const h = journalBaseline && journalBaseline.holdings;
   if (h && h[from]) {
     h[dest] = h[dest] ? mergeStates(h[dest], h[from]) : h[from];
@@ -2477,7 +2529,7 @@ function usdYear(Y, rows = Y ? new Map(yearSum(Y).rows.map(r => [r.name, r])) : 
     Object.assign(u, { won: r.gain, rate, fx0: got ? got.rate : kept ? kept.fx : fx0, fee: c.fee || 0, tax: c.tax || 0, n: c.n || 0, paid: !!c.known, start: null, blank: !!r.guess });
     for (const key of u.blind.keys()) if (!u.sold.has(key) && !(Y ? heldItems(Y) : pf).some(s => tradeKey(s) === key)) u.blind.delete(key);
     // 거래가 아닌데 수량이 바뀐 것 (입고·출고, 직접 맞춘 수량). 원가가 그대로면 분할이므로 뺀다
-    const sets = u.sets.map(({ day, t }) => { const w = snapOf(t), usd = worth(t.qty, t.price, 1) - worth(w.qty, w.avg, 1); return { day, usd, won: worth(t.qty, t.price, t.avgFx || rate) - worth(w.qty, w.avg, w.fx || rate), size: Math.abs(t.qty - w.qty) * (t.price || w.avg), split: w.qty > 0 && t.qty > 0 && Math.abs(usd) <= w.qty * w.avg * 0.001 }; }).filter(x => x.size > 0 && !x.split);
+    const sets = u.sets.map(({ day, t }) => { const w = snapOf(t), usd = worth(t.qty, t.price, 1) - worth(w.qty, w.avg, 1), back = t.back || 0; return { day, usd: usd + back / (t.avgFx || w.fx || rate), won: worth(t.qty, t.price, t.avgFx || rate) - worth(w.qty, w.avg, w.fx || rate) + back, size: Math.abs(t.qty - w.qty) * (t.price || w.avg), split: w.qty > 0 && t.qty > 0 && Math.abs(usd) <= w.qty * w.avg * 0.001 }; }).filter(x => x.size > 0 && !x.split);
     const sum = f => sets.reduce((n, x) => n + f(x), 0), flow = u.value + u.flow + u.divWon - r.gain;
     if (got) usdDone(u, got.usd, got.won, got.moves, got.movesWon);
     else if (kept) { const l = kept.items.filter(x => x.acct === name && x.market === 'US' && x.qty > 0); usdDone(u, l.reduce((n, x) => n + (x.close == null ? x.cost / kept.fx : x.close * x.qty), 0), l.reduce((n, x) => n + valueAt(x, kept.fx), 0), sum(x => x.usd), sum(x => x.won)); }
@@ -2696,10 +2748,17 @@ function realizedAfter(year, skipped = false) {
 }
 const FROM_KEYS = ['from', 'fromPx', 'fromWas'], dropFrom = ya => { for (const k of FROM_KEYS) delete ya[k]; };
 const fromParts = a => a.from ? Object.fromEntries(FROM_KEYS.filter(k => a[k]).map(k => [k, a[k]])) : {};
+// 지금까지 맞춘 기록의 back은 닫는 해의 시작 손익에 들어 있다 (새해에 맞춘 것도 연말 전부터 틀렸던 것으로 본다: heldAt)
+function shutBacks(year) {
+  const list = journalLog.flatMap(e => (e.trades || []).filter(t => t.back && !t.backIn));
+  for (const t of list) t.backIn = year;
+  if (list.length) saveJournal();
+}
 // 정산: Y를 확정하고 새해의 시작값을 넣는다
 function closeYear(Y) {
   const later = realizedAfter(Y.year), sum = yearSum(Y);
   yearHistory.push(Y);
+  shutBacks(Y.year);
   for (const ya of yearAccounts) dropFrom(ya);   // 새해는 모든 계좌를 1월 1일부터 센다
   for (const r of sum.rows.filter(r => !r.divOnly)) {
     delete yearAcct(r.name).flowSet;
@@ -2723,11 +2782,11 @@ function reopenYear() {
     const diff = Math.round((yearEndPnl || 0) - (ya.yearEndPnl || 0) + (unseen[name] || 0) + divNow(name) - div);
     for (const d of dailyPnl) if (d.date > yearEnd(last.year)) d.value += d.date >= from ? diff : divBetween(yearEnd(last.year), d.date, dividends, name);
   }
-  const Y = yearHistory.pop();
+  const Y = yearHistory.pop(), backs = sumBacks(journalLog);
   if (!Y.skipped) {
     for (const a of Y.accts) {
       const ya = yearAcct(a.name);
-      Object.assign(ya, { yearEndPnl: a.prevPnl || 0, yearEndEval: a.prevEval || 0, yearEndFx: a.prevFx || 0, realized: (ya.realized || 0) + (a.realized || 0), yearNetFlow: a.flowWas || 0, ...fromParts(a) });
+      Object.assign(ya, { yearEndPnl: (a.prevPnl || 0) + (backs.get('|' + a.name) || 0), yearEndEval: a.prevEval || 0, yearEndFx: a.prevFx || 0, realized: (ya.realized || 0) + (a.realized || 0), yearNetFlow: a.flowWas || 0, ...fromParts(a) });
       if (a.auto === undefined) delete ya.flowAuto; else ya.flowAuto = a.auto;
       if (a.flowSet) ya.flowSet = true;
     }
@@ -3164,6 +3223,7 @@ async function skipYear() {
   if (!await confirmFresh(`${year}년을 정산하지 않고 넘어갈까요?\n📊 손익 계좌의 작년말 손익액·평가금액과 실현 수익금을 이미 ${year + 1}년 값으로 직접 고친 경우에만 눌러 주세요. ${div ? `계좌 금액은 바뀌지 않고, ${year}년에 받은 배당금 ${fmt(div)}원만 금년 손익에서 빠집니다.` : '금액은 아무것도 바뀌지 않습니다.'}`)) return;
   if (!await keepUndo('연말 정산 건너뛰기', 'year')) return;
   yearHistory.push({ year, at: Date.now(), skipped: true, ...(froms.length && { froms }) });
+  shutBacks(year);
   if (div) shiftDaily(year, -div);
   if (froms.length) { for (const ya of yearAccounts) dropFrom(ya); saveYear(); }
   saveYears();
@@ -4348,7 +4408,7 @@ async function delStock(id) {
 // 기준점 이전 기록은 보관용이라 그대로 둔다 (확정한 실현손익에 이미 들어 있음)
 function removeJournalTradesFor(key) {
   divKeys.add(key);
-  const early = countsEarly(key.slice(0, key.indexOf('|')));
+  const early = countsEarly(key.slice(0, key.indexOf('|'))), backs = sumBacks(journalLog);
   for (const e of journalLog) {
     if (isBaselineLocked(e.id) || !(e.trades || []).some(t => tradeKey(t) === key)) continue;
     const autoTitle = e.title === generateJournalTitle(e.trades);
@@ -4360,6 +4420,7 @@ function removeJournalTradesFor(key) {
     if (autoTitle) e.title = generateJournalTitle(e.trades);
   }
   journalLog = journalLog.filter(e => (e.trades || []).length > 0);
+  moveBacks(backs, sumBacks(journalLog));
   saveJournal();
   saveYear();
   cleanDailyLinks();
@@ -5084,7 +5145,7 @@ async function saveEdit() {
     if (!await confirmFresh(lines.join('\n'))) return;
   }
   if (changed) {
-    recordAdjust([adjustTrade(s, st)], `수량 맞춤: ${stockLabel(s)} ${fmtQty(st.qty, s.market)}`);
+    recordAdjust([{ ...adjustTrade(s, st), ...blindBack(s, now, st) }], `수량 맞춤: ${stockLabel(s)} ${fmtQty(st.qty, s.market)}`);
   }
   const cur = holdingsOf(key)[0];
   if (s.market === 'MANUAL') {
@@ -5563,7 +5624,7 @@ let brokerJs = null;
 async function openFiles() {
   brokerJs = brokerJs || new Promise((ok, fail) => { const s = document.createElement('script'); s.src = 'broker.js'; s.onload = ok; s.onerror = () => { s.remove(); fail(new Error('load')); }; document.head.appendChild(s); });
   try { await brokerJs; } catch(e) { brokerJs = null; alert('파일 넣기 화면을 불러오지 못했습니다. 네트워크를 확인하고 다시 눌러 주세요.'); return; }
-  if (document.getElementById('journal-modal').classList.contains('open') && journalView === 'list') broker.open();
+  if (document.getElementById('journal-modal').classList.contains('open') && ['list', 'check'].includes(journalView)) broker.open();
 }
 
 function renderJournalContent() {
@@ -6382,7 +6443,8 @@ function renderCheckView(el) {
       return item(g.acct, `<b>${esc(g.acct || '계좌 미지정')}</b> — 거래 ${g.n}건, 매도 실현손익 ${fmtSign(g.pnl)}원`, `<select>${opts}</select>${btn('이 계좌의 기록으로 연결', 'linkAcct(this)', true)}${btn('이제 없는 계좌', "keepRecord(this,'gone')")}`);
     }).join(''));
   }
-  html += '<div class="check-help" style="margin-top:20px">기록과 앱은 맞는데 증권사 잔고와 다르다면, 빠뜨렸거나 잘못 입력한 거래가 있는 것입니다. 종목 카드를 눌러 "종목 편집"에서 실제 수량으로 고치면 그 시점의 수량으로 확정됩니다.</div>';
+  html += '<div class="check-help" style="margin-top:20px">기록과 앱은 맞는데 증권사 잔고와 다르다면, 빠뜨렸거나 잘못 입력한 거래가 있는 것입니다. 증권사에서 받은 <b>지금 잔고</b> 파일을 넣으면 한꺼번에 맞춥니다. 한 종목만 다르면 종목 카드를 눌러 "종목 편집"에서 실제 수량으로 고쳐도 됩니다.</div>';
+  html += `<div class="check-btns">${btn('📄 지금 잔고 파일로 맞추기', 'openFiles()')}</div>`;
   if (undo) html += `<div class="check-btns">${btn(`${undo.redo ? '↪ 되돌린 것 취소' : '↩ 되돌리기'}: ${undo.label} (${new Date(undo.at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })})`, 'undoLast()')}</div>`;
   html += '<button class="btn-secondary" onclick="closeJournalModal()" style="margin-top:16px">닫기</button>';
   el.innerHTML = html;
