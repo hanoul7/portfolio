@@ -1951,8 +1951,7 @@ function rebuild(k, ctx, x0) {
     const now = basis.get(x.t), was = x.src && old.basis.get(x.src);
     if (x.isNew || !(was && nearNum(was.avg, now.avg) && nearNum(was.fx, now.fx))) { x.t.realized = realizedOf(now, x.t); setCost(x.t, now); }
   }
-  const first = yearHistory.length ? yearHistory[0].year : openYear();
-  const booked = (e, t) => t.type === 'sell' && yearOf(tradeDay(e, t)) >= first;
+  const booked = (e, t) => t.type === 'sell' && inBooks(tradeDay(e, t), k.acct);
   for (const { e, t } of [...lead, ...out]) if (booked(e, t) && t.realized) tally(plan, k.acct, tradeDay(e, t), t.realized);
   // (확정한 금액에 이미 들어 있다고 표시해 둔 매도도 파일의 매도로 바뀌므로 그 몫을 뺀다)
   for (const { e, t } of chain) if (booked(e, t)) { const won = t.realized || (t.noPnl && k.drop.has(t) ? realizedOf(old.basis.get(t), { ...t, noPnl: false }) : 0); if (won) tally(plan, k.acct, tradeDay(e, t), -won); }
@@ -1976,12 +1975,14 @@ function seat(all, rank) {
   for (const list of groupBy(all.filter(x => x.isNew && rank.has(x.t)), x => x.e).values()) { const r = list.map(x => rank.get(x.t)).sort((a, b) => a - b); list.forEach((x, i) => rank.set(x.t, r[i])); }
 }
 
+// 그날 판 것을 어느 해의 실현손익에 세는지 (앱이 아는 첫해보다, 기준일을 정한 계좌는 기준일보다 앞이면 세지 않는다)
+const inBooks = (day, acct) => canFrom() ? bookOf(day, acct) !== NO_BOOK : yearOf(day) >= (yearHistory.length ? yearHistory[0].year : openYear());
 // 금년(또는 정산한 해)의 실현손익: 손으로 넣어 둔 금액이 기록의 합계와 다르면 어느 쪽으로 할지 고르게 한다
 function chooseRealized(res, job) {
-  const { plan } = res, { answers } = job, open = openYear(), first = yearHistory.length ? yearHistory[0].year : open, bookYear = day => { const Y = bookOf(day); return Y ? Y.year : open; };
-  const sums = log => { const m = new Map(); for (const e of log) for (const t of (e.trades || [])) if (t.type === 'sell' && t.realized && yearOf(tradeDay(e, t)) >= first) { const id = (t.acct || '') + '|' + bookYear(tradeDay(e, t)); m.set(id, (m.get(id) || 0) + t.realized); } return m; };
+  const { plan } = res, { answers } = job, open = openYear(), bookId = (day, acct) => { const Y = bookOf(day, acct); return acct + '|' + (Y ? Y.year : open); };
+  const sums = log => { const m = new Map(); for (const e of log) for (const t of (e.trades || [])) if (t.type === 'sell' && t.realized && inBooks(tradeDay(e, t), t.acct || '')) { const id = bookId(tradeDay(e, t), t.acct || ''); m.set(id, (m.get(id) || 0) + t.realized); } return m; };
   const was = sums(journalLog), now = sums(plan.log), books = new Set([...Object.keys(plan.realized).map(a => a + '|' + open), ...Object.entries(plan.closed).flatMap(([y, s]) => Object.keys(s).map(a => a + '|' + y))]);
-  for (const g of res.groups) for (const x of g.events) if (x.kind === 'sell' && yearOf(x.day) >= first) books.add(g.acct + '|' + bookYear(x.day));
+  for (const g of res.groups) for (const x of g.events) if (x.kind === 'sell' && inBooks(x.day, g.acct)) books.add(bookId(x.day, g.acct));
   for (const id of books) {
     const cut = id.lastIndexOf('|'), acct = id.slice(0, cut), year = +id.slice(cut + 1), Y = yearHistory.find(y => y.year === year);
     if (Y && Y.skipped) continue;
@@ -1989,7 +1990,7 @@ function chooseRealized(res, job) {
     const box = Y ? plan.closed[year] || (plan.closed[year] = {}) : plan.realized, diff = Math.round(box[acct] || 0), sum = Math.round(now.get(id) || 0);
     // 파일이 이 계좌의 그해 거래를 처음부터 끝까지 담았는지 (한 해의 일부만 담았으면, 직접 적어 둔 금액에는 바뀐 만큼만 더한다)
     const mine = res.groups.filter(g => g.acct === acct && g.ranges.length), kinds = new Set([...pf, ...journalLog.flatMap(e => e.trades || [])].filter(s => (s.acct || '') === acct && s.ticker).map(clsOf));
-    const whole = mine.length > 0 && mine.every(g => g.ranges[0][0] <= `${year}-01-10` && g.ranges[g.ranges.length - 1][1] >= (Y ? `${year}-12-20` : addDay(job.today, -12)) && !g.only && g.sides.size > 1) && [...kinds].every(c => mine.some(g => g.cls === c));
+    const whole = mine.length > 0 && mine.every(g => g.ranges[0][0] <= addDay(appStart(acct, Y), 10) && g.ranges[g.ranges.length - 1][1] >= (Y ? `${year}-12-20` : addDay(job.today, -12)) && !g.only && g.sides.size > 1) && [...kinds].every(c => mine.some(g => g.cls === c));
     const typed = Math.abs(held - Math.round(was.get(id) || 0)) > 1, pick = answers.real.get(id) || (!typed || whole ? 'file' : 'diff');
     const to = pick === 'file' ? sum : pick === 'keep' ? held : held + diff;
     if (to !== held) box[acct] = to - held; else delete box[acct];
@@ -2209,10 +2210,12 @@ function divRows(p) {
   const vague = rows.filter(r => r.x.cur === 'USD' && !r.x.told), whole = vague.length > 0 && vague.every(r => r.x.net % 1 === 0 && r.x.net >= 100), usd = x => x.cur === 'USD' && !x.won && !p.won && (x.told || !whole);
   return [...groupBy(rows, r => [r.x.day, idOfDiv(r.x) || r.x.at, usd(r.x)].join('|')).values()].map(l => ({ day: l[0].x.day, id: idOfDiv(l[0].x), x: l[0].x, net: total(l, r => r.net), gross: l.every(r => r.gross) ? total(l, r => r.gross) : 0, sure: l.every(r => r.x.sure), pre: l.every(r => r.x.pre), usd: usd(l[0].x), fx: l[0].x.fx || 0, no: p.no, file: p.file }));
 }
-// job = { parts: 쓰기로 한 거래 파일 조각들, rate: 날짜 → 환율, today, answers: Map(배당 id → 체크했는지), anew: 올해를 새로 만드는 중 = 직접 적은 것보다 파일을 따른다 }
+// job = { parts: 쓰기로 한 거래 파일 조각들, rate: 날짜 → 환율, today, answers: Map(배당 id → 체크했는지), anew: 올해를 새로 만드는 중 = 직접 적은 것보다 파일을 따른다, since: 계좌 → 올해 손익이 0에서 시작하는 날 }
 // → { n: 파일의 배당 수, same, add, fix, days: 날짜만 고침, ask: 직접 넣거나 뺀 것과 다름, gone: 파일에 없음, none: 확인을 기다리던 것인데 파일에 없음, old, lost, list: 넣은 뒤의 배당 목록, sums, changed }
-function planDivs({ parts, rate, today, answers, anew }) {
-  const out = { n: 0, same: 0, add: [], fix: [], days: [], ask: [], gone: [], none: 0, old: 0, lost: 0 }, starts = bookStarts(), passed = new Set(yearHistory.filter(Y => Y.skipped).map(Y => Y.year));
+function planDivs({ parts, rate, today, answers, anew, since = appStart }) {
+  const out = { n: 0, same: 0, add: [], fix: [], days: [], ask: [], gone: [], none: 0, old: 0, lost: 0 }, start0 = bookStarts().pop();
+  // 어느 해의 손익에도 들지 않는 날. 기준일을 1월 1일보다 앞으로 정한 계좌는 그날부터 센다
+  const isOld = (day, acct) => { const Y = yearHistory.find(Y => day <= yearEnd(Y.year)); return Y ? !!Y.skipped || day <= [yearEnd(Y.year - 1), appStart(acct, Y)].sort()[0] : day <= [start0, since(acct)].sort()[0]; };
   const known = groupBy([...pf, ...journalLog.flatMap(e => e.trades || [])].filter(s => s.ticker).map(s => ({ s, key: tradeKey(s) })), x => x.s.acct || ''), names = new Set([...known.values()].flat().map(k => normName(k.s.name)));
 
   // ① 파일의 배당. 겹친 파일에 함께 든 것은 한 번만 센다 (계좌번호가 다르면 더한다)
@@ -2233,7 +2236,7 @@ function planDivs({ parts, rate, today, answers, anew }) {
     let net = total(list, d => d.net), gross = list.every(d => d.gross) ? total(list, d => d.gross) : 0;
     if (list.every(d => d.pre)) { gross = net; net = usd ? Math.round(net * 85) / 100 : netDividend('KR', 1, net, taxFree(acct)); }   // '세전' 금액만 적힌 표
     if (day > today) continue;
-    if (startOf(day, starts) === '9999' || passed.has(yearOf(day))) { out.old++; continue; }
+    if (isOld(day, acct)) { out.old++; continue; }
     if (!(fx > 0)) { out.lost++; continue; }
     const s = x.ticker ? appStock(acct, x, known) : null;
     rows.push({ date: day, acct, memo: s ? s.name : x.name || '', sid: s ? stockId(s) : '', net: usd ? Math.round(net * 100) / 100 : Math.round(net), gross, sure, usd, fx });
@@ -2355,8 +2358,8 @@ function mixedGold({ hist, year }) {
       if (k.start) {
         out.lost = true;
         // 잘못 들어간 매도를 채우려고 만든 시작 잔고이면 진짜 금은 없던 것이다
-        const { e, t } = k.start, low = [...groupBy(list.filter(x => mine.includes(x.t)), x => x.e.date)].sort((a, b) => a[0] < b[0] ? -1 : 1).reduce((r, [, l]) => { r.sum += total(l, x => x.t.type === 'buy' ? x.t.qty : -x.t.qty); r.low = Math.min(r.low, r.sum); return r; }, { sum: 0, low: 0 }).low;
-        const to = Math.abs(t.qty + low) < QTY_EPS ? 0 : Math.max(0, cleanQty(t.qty + by)), v = closeFor({ market: 'GOLD', ticker: 'GOLD', key }, { hist, day: y0, rate: (closeOn((hist || {})['USDKRW:FX'], y0) || {}).close || usdkrw, close: new Map(), old: null }).close || t.price, more = (to - t.qty) * v;
+        const { e, t } = k.start, day = appStart(k.acct) < y0 ? appStart(k.acct) : y0, low = [...groupBy(list.filter(x => mine.includes(x.t)), x => x.e.date)].sort((a, b) => a[0] < b[0] ? -1 : 1).reduce((r, [, l]) => { r.sum += total(l, x => x.t.type === 'buy' ? x.t.qty : -x.t.qty); r.low = Math.min(r.low, r.sum); return r; }, { sum: 0, low: 0 }).low;
+        const to = Math.abs(t.qty + low) < QTY_EPS ? 0 : Math.max(0, cleanQty(t.qty + by)), v = closeFor({ market: 'GOLD', ticker: 'GOLD', key }, { hist, day, rate: (closeOn((hist || {})['USDKRW:FX'], day) || {}).close || usdkrw, close: new Map(), old: null }).close || t.price, more = (to - t.qty) * v;
         // 시작 잔고의 평단도 달러 거래가 섞인 채로 거꾸로 푼 값이다. 섞이기 전의 평단에서 다시 푼다 (시세로 어림한 평단은 그대로 둔다)
         const rest = chainFor(key, journalLog).filter(x => x.t.type !== 'adjust' && !x.t.noEffect && x.e.date > e.date).map(x => ({ kind: x.t.type, qty: x.t.qty, price: x.t.price, fx: 0 })), s0 = to && !t.guess && solveAvg(to, rest, { ...k.before, fx: 0 });
         const mineToo = s => s.start && tradeKey(s) === key;
@@ -2399,7 +2402,9 @@ function mixedView() {
 }
 // ── 8-2. 올해를 파일로 새로 만들기 ──
 // 파일이 있는 계좌·시장은 앱의 기록을 쓰지 않는다. 작년 말 잔고를 '시작 잔고' 기록 하나로 적고, 거기서부터 파일의 거래를 잇는다 (잇는 일은 planFiles가 한다).
-// 작년 말 잔고는 그 무렵의 잔고 파일에서, 없으면 지금 잔고에서 올해 거래를 거꾸로 빼서 구한다. 잔고 파일이 하나도 없으면 지금 앱의 수량에서 거꾸로 뺀다.
+// 작년 말 잔고는 그 무렵의 잔고 파일에서, 없으면 지금 잔고에서 올해 거래를 거꾸로 빼서 구한다. 잔고 파일이 하나도 없으면 파일의 첫 거래 앞에는 가진 주식이 없던 계좌로 보고(judge),
+// 그 전부터 있던 흔적이 있을 때만 지금 앱의 수량에서 거꾸로 뺀다.
+// 계좌마다 기준일(from)을 정할 수 있다: 1월 1일이 아니면 그 전날(g.y0)의 잔고에서 시작해 그 뒤의 거래를 모두 센다. 지난해 10월 뒤에 처음 거래한 계좌는 첫 거래일부터 센다
 // 금년 손익 = 지금 평가금액 + 판 금액 − 산 금액 + 배당금 − 작년 말 평가금액이므로, 산 가격(평단)을 몰라도 맞는다. 평단은 증권사의 '실현손익'과 견줄 때만 쓰인다
 const SPLITS = [1.5, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 40, 50, 100];
 // 두 가격(수량)의 비율이 주식 분할 때문인지: 1 = 같은 값, 2나 0.1 같은 값 = 분할(병합), 0 = 알 수 없음
@@ -2411,10 +2416,13 @@ function splitOf(v) {
 // 거래 하나를 지난 뒤의 수량·평단·환율. by = 늘어난 수량
 const stepOn = (s, x) => x.kind === 'buy' ? mergeStates(s, { qty: x.qty, avg: x.price, fx: x.fx }) : { ...s, qty: Math.max(0, cleanQty(s.qty + x.by)), ...(x.kind === 'move' && !x.out && s.qty > 0 && s.qty + x.by > 0 && { avg: s.avg * s.qty / (s.qty + x.by) }) };
 const isStart = (y0, day) => day >= addDay(y0, -20) && day <= addDay(y0, 45);   // 작년 말 잔고로 볼 수 있는 날
+// 앱에 정해 둔 계좌의 기준일과, 그 계좌의 손익이 0에서 시작하는 날. 예전 화면을 열어 둔 채 이 파일만 새로 받은 창은 기준일을 모른다
+const canFrom = () => typeof fromOf === 'function', appFrom = acct => canFrom() ? fromOf(acct) : '', appStart = (acct, Y) => canFrom() ? startIn(acct, Y) : Y ? yearEnd(Y.year - 1) : bookStarts().pop();
+const lastFall = year => `${year - 1}-10-01`;   // 이날부터 지난해 말 사이에 처음 거래한 계좌는 첫 거래일부터 센다
 
-// job = planFiles의 것 + { year: 새로 만들 해 }. answers에는 close(종목 → 작년 말 종가)와 quiet(올해 거래가 없었다고 답한 계좌)가 더 있다
+// job = planFiles의 것 + { year: 새로 만들 해 }. answers에는 close(종목 → 시작하는 날의 종가), quiet(올해 거래가 없었다고 답한 계좌), zero(계좌|시장 → 첫 거래 앞에는 주식이 없었는지), from(계좌 → 기준일, '' = 1월 1일)이 더 있다
 function planAnew(job) {
-  const { year, today, hist, answers } = job, y0 = yearEnd(year - 1), rate = rateOn(job, y0) || usdkrw, real = { pf, journalLog, journalBaseline };
+  const { year, today, hist, answers } = job, Y0 = yearEnd(year - 1), real = { pf, journalLog, journalBaseline }, rateAt = day => rateOn(job, day) || usdkrw;
   const byDay = (a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0, dayIn = (e, t) => t.type === 'adjust' ? e.date : sessionDay(e, t);
 
   // ① 파일을 계좌·시장별로 모은다. 배당만 적힌 파일로는 거래가 없었다고 볼 수 없다
@@ -2426,40 +2434,105 @@ function planAnew(job) {
     g.cal = cal;
     g.end = g.parts.map(to).sort().pop() || today;
     g.stated = g.parts.length > 0 && g.parts.every(p => p.from && p.to);
-    if (g.stated) g.parts.map(p => [p.range ? p.range[0] : back(p, p.from), to(p)]).sort((a, b) => a[0] < b[0] ? -1 : 1).reduce((end, r) => { const last = cal.before(r[0]); if (last > end && cal.back(last, 0) > end) g.holes.push({ g, from: addDay(end, 1), to: last }); return end > r[1] ? end : r[1]; }, y0);
-    g.kept = day => day > g.end || g.holes.some(h => day >= h.from && day <= h.to);   // 파일이 담지 않은 날: 앱의 기록을 쓴다
+    g.spans = g.stated ? g.parts.map(p => [p.range ? p.range[0] : back(p, p.from), to(p)]).sort((a, b) => a[0] < b[0] ? -1 : 1) : [];
+    g.events = mergeEvents(g.parts.filter(p => p.events.length));
+    g.first = (g.events[0] || {}).day || '';
     return g;
-  });
-  const covers = p => p.events.some(x => x.day > y0) || !!(p.from && p.to && p.range && p.range[1] > addDay(y0, 30));   // 그해를 담은 파일인지 (조회기간이 적혀 있으면 거래가 없어도 된다)
-  const groups = all.filter(g => g.parts.some(covers) || answers.quiet.has(g.id)), byId = new Map(groups.map(g => [g.id, g]));
-  const out = { year, y0, rate, waiting: all.filter(g => !groups.includes(g)), groups, dropped: [], kept: [], accts: [], noClose: [], more: [], thin: [], memos: [], mine: new Map() };
-  if (!groups.length) return { anew: out, groups: [], same: 0, changes: [], gone: [], strays: [], asks: [], noAvg: [], checks: [], warns: [], real: [], odd: [], idle: [], hand: [], memos: new Set(), keys: new Map(), plan: { log: journalLog, positions: [], realized: {}, closed: {}, links: new Map() } };
+  }), byId = new Map(all.map(g => [g.id, g]));
+  // y0 뒤로 파일이 담지 않은 기간. 조회기간이 적혀 있지 않은 파일은 그해 1월 1일부터 담은 것으로 보고, 그보다 앞은 첫 거래부터만 믿는다 (quiet = 화면에 알리지 않는다)
+  const gapsOf = (g, y0) => {
+    const out = [], head = g.first && [addDay(g.first, -1), Y0].sort()[0];
+    if (!g.stated) return head > y0 ? [{ g, from: addDay(y0, 1), to: head, quiet: true }] : [];
+    g.spans.reduce((end, r) => { const last = g.cal.before(r[0]); if (last > end && g.cal.back(last, 0) > end) out.push({ g, from: addDay(end, 1), to: last }); return end > r[1] ? end : r[1]; }, y0);
+    return out;
+  };
+  const inGaps = (g, gaps) => day => day > g.end || gaps.some(h => day >= h.from && day <= h.to);   // 파일이 담지 않은 날: 앱의 기록을 쓴다
 
   // 코드 없이 이름으로 넣어 둔 종목은 파일에 적힌 같은 이름의 종목으로 본다. 파일에 나오지 않는 비상장 종목은 이 파일의 것이 아니므로 그대로 둔다
-  const codes = new Map(groups.flatMap(g => [...g.parts.flatMap(p => p.recs), ...g.bals.flatMap(b => b.rows)].filter(r => r.ticker && r.name).map(r => [g.id + '|' + normName(r.name), { ticker: canonTicker(r.ticker, r.market), market: r.market }])));
+  const codes = new Map(all.flatMap(g => [...g.parts.flatMap(p => p.recs), ...g.bals.flatMap(b => b.rows)].filter(r => r.ticker && r.name).map(r => [g.id + '|' + normName(r.name), { ticker: canonTicker(r.ticker, r.market), market: r.market }])));
   const codeOf = t => (nameOnly(t) || t.market === 'MANUAL') && codes.get((t.acct || '') + '|' + clsOf(t) + '|' + normName(t.name || t.ticker));
   const groupOf = t => { const g = t.ticker && byId.get((t.acct || '') + '|' + clsOf(t)); return g && (t.market !== 'MANUAL' || codeOf(t)) ? g : null; };
   const idOf = t => { const s = { acct: t.acct || '', ticker: canonTicker(t.ticker, t.market), market: t.market, ...codeOf(t) }; return { ...s, key: tradeKey(s), name: t.name || t.ticker }; };
   const names = new Map(), old = new Map();   // old = 앱의 기록 (종목마다, 적은 차례대로)
   for (const s of [...journalLog.flatMap(e => e.trades || []), ...pf]) if (groupOf(s) && s.name && s.name !== s.ticker) names.set(idOf(s).key, s.name);
   for (const chain of chainsOf(journalLog).values()) if (groupOf(chain[0].t)) { const { key } = idOf(chain[0].t); old.set(key, [...(old.get(key) || []), ...chain]); }
-  const cur = new Map();   // 지금 앱의 수량
-  for (const s of pf) if (groupOf(s)) { const { key } = idOf(s); cur.set(key, mergeStates(cur.get(key) || ZERO_POS, stateOf(s))); }
+  const cur = new Map(), cards = new Map();   // 지금 앱의 수량과 종목 카드
+  for (const s of pf) if (groupOf(s)) { const { key } = idOf(s); if (!cards.has(key)) cards.set(key, s); cur.set(key, mergeStates(cur.get(key) || ZERO_POS, stateOf(s))); }
   const now = key => cur.get(key) || ZERO_POS;
-  // 앱이 알고 있던 작년 말의 수량과 평단. day = 그 수량을 앱에 넣은 날 (모르면 올해 첫 기록의 날)
-  const then = key => {
-    const chain = old.get(key) || [], x = chain.find(({ e, t }) => dayIn(e, t) > y0 && hasSnap(t)), made0 = chain.find(({ t }) => t.start), card = pf.find(s => groupOf(s) && idOf(s).key === key), made = card ? Number((String(card.id).match(/^r?(\d{13})/) || [])[1]) || 0 : 0;
+  // 앱이 알고 있던 시작하는 날(y0)의 수량과 평단. day = 그 수량을 앱에 넣은 날 (모르면 그 뒤 첫 기록의 날)
+  const then = (key, y0) => {
+    const chain = old.get(key) || [], x = chain.find(({ e, t }) => dayIn(e, t) > y0 && hasSnap(t)), made0 = chain.find(({ t }) => t.start), card = cards.get(key), made = card ? Number((String(card.id).match(/^r?(\d{13})/) || [])[1]) || 0 : 0;
     const at = x ? dayIn(x.e, x.t) : '', born = made > 1e12 ? localDay(new Date(made)) : '';
     return { ...(x ? snapOf(x.t) : now(key)), day: born && (!at || born <= at) ? born : at, start: made0 && made0.t };
   };
+  const same = (a, b) => Math.abs(a - b) < QTY_EPS, byOf = t => t.type === 'buy' ? t.qty : -t.qty, cutOf = (g, b, n) => b.asof > today || (!n && b.asof >= today) ? '9999-12-31' : g.cal.back(b.asof, n);
+  // 종목마다 y0 뒤의 드나듦 (파일이 담지 않은 날은 앱의 기록으로)
+  const flowsOf = (g, y0) => {
+    const kept = inGaps(g, gapsOf(g, y0)), own = [...old].flatMap(([key, chain]) => chain.filter(({ e, t }) => groupOf(t) === g && t.type !== 'adjust' && dayIn(e, t) > y0 && kept(dayIn(e, t))).map(({ e, t }) => ({ key, day: dayIn(e, t), by: byOf(t) })));
+    return groupBy([...g.events.map(x => ({ key: idOf({ ...x, acct: g.acct }).key, day: x.day, by: flowOf(x) })), ...own].sort(byDay), x => x.key);
+  };
+  // 잔고 파일이 없는 계좌·시장: 파일의 첫 거래 앞에는 가진 주식이 없었다고 볼 수 있는지.
+  //   short = 산 것보다 더 판 종목 (한둘은 파일에 안 나오는 입고일 수 있다), held = 앱에는 그 전부터 가지고 있던 것으로 적혀 있는데 파일에는 그만큼 산 기록이 없는 종목
+  const judge = (g, y0) => {
+    const flows = flowsOf(g, y0), sum = (key, day) => cleanQty(total((flows.get(key) || []).filter(x => x.day <= day), x => x.by));
+    const short = [...flows].filter(([, l]) => { let q = 0; return [...groupBy(l, x => x.day).values()].some(d => (q += total(d, x => x.by)) < -QTY_EPS); }).map(x => x[0]);
+    const held = [...new Set([...cur.keys(), ...old.keys()])].filter(key => {
+      const app = groupOf((old.get(key) || [])[0] ? old.get(key)[0].t : cards.get(key)) === g && then(key, y0);
+      if (!app) return false;
+      const was = !(job.guess || []).includes(key) && (old.get(key) || []).find(({ t }) => t.start && t.qty > QTY_EPS);   // 전에 파일로 만들 때 넣어 둔 시작 잔고
+      if (was) return sum(key, was.e.date) < was.t.qty / 2;
+      if (!(app.qty > QTY_EPS)) {   // 올해 앱에 처음 적어 지금도 가진 종목인데, 그 한 달 뒤까지도 파일에는 산 적이 없다 (전부터 가지고 있던 것을 늦게 적은 것. 달을 잘못 적은 것은 아니다)
+        const x = (old.get(key) || []).find(({ e, t }) => dayIn(e, t) > y0);
+        return !!x && x.t.type !== 'sell' && now(key).qty > QTY_EPS && !(flows.get(key) || []).some(f => f.by > 0 && f.day <= addDay(dayIn(x.e, x.t), 35));
+      }
+      // 앱에 적은 날까지 파일에서 산 것이 그 수량의 절반을 넘으면 앱의 수량이 조금 틀린 것이다. y0 뒤에 적은 수량이면 그때까지 파일에 산 것이 전혀 없어야 한다
+      const day = app.day || today, got = Math.max(sum(key, addDay(day, -1)), sum(key, day), sum(key, y0));
+      return got < app.qty / 2 && (!app.day || day <= y0 || !(got > QTY_EPS));
+    });
+    const named = key => names.get(key) || (g.events.find(x => idOf({ ...x, acct: g.acct }).key === key) || {}).name || key.split('|').pop();
+    return { short: short.map(named), held: held.map(named), ok: !held.length && short.length * 10 <= flows.size };
+  };
+  const looks = new Map(), look = (g, y0) => { const id = g.id + y0; if (!looks.has(id)) looks.set(id, judge(g, y0)); return looks.get(id); };
+  // y0에 이 계좌·시장에 가진 주식이 없었는지: 직접 답한 것 → 지금 잔고에서 거꾸로 뺀 것 (열에 하나쯤은 빠진 거래로 본다) → 파일의 거래와 앱의 기록
+  const emptyAt = (g, y0) => {
+    if (answers.zero.has(g.id)) return answers.zero.get(g.id);
+    if (!g.bals.length) return look(g, y0).ok;
+    const b = g.bals[g.bals.length - 1], flows = flowsOf(g, y0), rows = new Map(b.rows.map(r => [idOf({ ...r, acct: g.acct }).key, r.qty])), keys = [...new Set([...rows.keys(), ...flows.keys()])];
+    return g.parts.length > 0 && [0, 1, 2, 3].some(n => { const c = cutOf(g, b, n); return keys.filter(key => !same(rows.get(key) || 0, total((flows.get(key) || []).filter(x => x.day <= c), x => x.by))).length * 10 <= keys.length; });
+  };
+  // 파일이 없는 시장과 비상장 종목은 앱의 기록으로 센다
+  const helds = new Map(), restAt = (acct, y0) => { if (!helds.has(y0)) helds.set(y0, [...heldAt(year - 1, rateAt(y0), y0).values()]); return helds.get(y0).filter(x => x.acct === acct && x.qty > 0 && !groupOf(x)); };
 
+  // 계좌마다 어느 날부터 셀지: 고른 날 → 앱에 정해 둔 기준일 → 지난해 10월 뒤에 처음 거래한 계좌는 첫 거래일 → 1월 1일
+  const base = new Map(), min = `${year - (yearHistory.length ? 0 : 1)}-01-01`, max = [today, yearEnd(year)].sort()[0], inRange = d => canFrom() && d >= min && d <= max;
+  for (const [acct, gs] of groupBy(all, g => g.acct)) {
+    const first = gs.map(g => g.first).filter(Boolean).sort()[0] || '', empty = () => gs.every(g => emptyAt(g, addDay(first, -1))) && !restAt(acct, addDay(first, -1)).some(x => !x.fresh), own = appFrom(acct);
+    // 조회기간의 첫날에 바로 거래가 있으면 그 전부터 있던 계좌일 수 있다
+    const began = first >= lastFall(year) && first <= Y0 && inRange(first) && (gs.every(g => !g.first || (g.stated && g.spans[0][0] <= addDay(first, -7))) || first <= `${year - 1}-12-20`) && !gs.some(g => g.bals.some(b => isStart(Y0, b.asof)));
+    const jan = yearAccounts.some(a => (a.name || '') === acct && a.from === '');   // 전에 1월 1일로 정해 둔 계좌
+    const pick = answers.from.has(acct) ? answers.from.get(acct) : inRange(own) ? own : began && !jan && empty() ? first : '', from = pick === `${year}-01-01` || !inRange(pick) ? '' : pick, y0 = from ? addDay(from, -1) : Y0;
+    base.set(acct, { from, y0, rate: rateAt(y0), first: inRange(first) && empty() ? first : '' });   // first = 고를 수 있는 첫 거래일 (그 앞에는 주식이 없던 계좌만)
+  }
+  // 일지는 기준일과 상관없이 아는 데까지 담는다: 1월 1일의 잔고부터, 지난해 말에 시작한 계좌는 첫 거래부터 (g.y0 = 그 전날). 그래야 나중에 기준일을 바꾸어도 맞는다.
+  // 기준일(base)은 손익을 세기 시작하는 날로만 쓴다
+  for (const g of all) {
+    const { y0: count } = base.get(g.acct), fresh = canFrom() && g.first >= lastFall(year) && g.first <= Y0 && (count < Y0 || !g.bals.some(b => isStart(Y0, b.asof))) && emptyAt(g, addDay(g.first, -1));
+    const y0 = [count, fresh ? addDay(g.first, -1) : Y0].sort()[0], holes = gapsOf(g, y0);
+    Object.assign(g, { y0, rate: rateAt(y0), holes, kept: inGaps(g, holes) });
+  }
+  // 그해를 담은 파일인지 (조회기간이 적혀 있으면 거래가 없어도 된다)
+  const covers = (g, p) => p.events.some(x => x.day > g.y0) || !!(p.from && p.to && p.range && p.range[1] > addDay(g.y0, 30)) || (answers.from.has(g.acct) && p.events.length > 0 && g.first >= lastFall(year));
+  const groups = all.filter(g => g.parts.some(p => covers(g, p)) || answers.quiet.has(g.id));
+  for (const g of all) if (!groups.includes(g)) byId.delete(g.id);
+  const out = { year, y0: Y0, base, min, max, waiting: all.filter(g => !groups.includes(g)), groups, dropped: [], kept: [], accts: [], noClose: [], more: [], thin: [], memos: [], mine: new Map() };
+  if (!groups.length) return { anew: out, groups: [], same: 0, changes: [], gone: [], strays: [], asks: [], noAvg: [], checks: [], warns: [], real: [], odd: [], idle: [], hand: [], memos: new Set(), keys: new Map(), plan: { log: journalLog, positions: [], realized: {}, closed: {}, links: new Map() } };
   // ② 종목마다 올해의 드나듦을 모으고 작년 말 수량을 정한다
   const guessed = [];
   for (const g of groups) {
-    const { cal, keys } = g, us = g.cls === 'US', fxOf = x => us ? rateOn(job, x.day) || x.fx || usdkrw : 0;
+    const { cal, keys, y0, rate } = g, us = g.cls === 'US', fxOf = x => us ? rateOn(job, x.day) || x.fx || usdkrw : 0;
     const at = x => { const s = idOf({ ...x, acct: g.acct }); if (!keys.has(s.key)) keys.set(s.key, { ...s, g, cls: g.cls, name: names.get(s.key) || s.name, steps: [], row: null }); return keys.get(s.key); };
-    const byOf = t => t.type === 'buy' ? t.qty : -t.qty, keep = x => { out.kept.push(x); at(x.t).steps.push({ day: x.day, app: true, kind: x.t.type, qty: x.t.qty, by: byOf(x.t), price: x.t.price, fx: x.t.avgFx || fxOf(x) }); };
-    for (const x of mergeEvents(g.parts.filter(p => p.events.length))) at(x).steps.push({ day: x.day, kind: isMove(x) ? 'move' : x.kind, corp: x.kind === 'corp', out: x.kind === 'out', qty: x.qty, by: flowOf(x), price: x.price || 0, fx: fxOf(x) });
+    const keep = x => { out.kept.push(x); at(x.t).steps.push({ day: x.day, app: true, kind: x.t.type, qty: x.t.qty, by: byOf(x.t), price: x.t.price, fx: x.t.avgFx || fxOf(x) }); };
+    for (const x of g.events) at(x).steps.push({ day: x.day, kind: isMove(x) ? 'move' : x.kind, corp: x.kind === 'corp', out: x.kind === 'out', qty: x.qty, by: flowOf(x), price: x.price || 0, fx: fxOf(x) });
     for (const [key, chain] of old) for (const { e, t } of chain) {
       const day = dayIn(e, t);
       if (groupOf(t) !== g || day <= y0) continue;
@@ -2469,19 +2542,25 @@ function planAnew(job) {
     }
     // 거래 파일에 잔고수량 칸이 있으면 올해 첫 거래 직전의 수량을 안다 (증권사 계좌 둘을 앱의 한 계좌로 모으는 것이면 쓸 수 없다)
     if (!g.parts.some(a => g.parts.some(b => otherAcct(a.no, b.no)))) for (const p of g.parts) for (const rows of groupBy(p.events.filter(x => x.day > y0 && x.left !== null && x.left !== undefined && signOf(x)), x => x.ticker).values()) {
-      const x = [...rows].sort((a, b) => a.i - b.i)[0], k = at(x), day = rows.map(r => r.day).sort()[0];
-      if (!k.steps.some(s => !s.app && s.day > y0 && s.day < day)) k.left = cleanQty(x.left - flowOf(x));
+      const x = [...rows].sort((a, b) => a.i - b.i)[0], k = at(x), day = rows.map(r => r.day).sort()[0], blank = p.events.some(e => e.ticker === x.ticker && e.day === day && signOf(e) && !rows.includes(e));
+      if (!blank && !k.steps.some(s => !s.app && s.day > y0 && s.day < day)) k.left = cleanQty(x.left - flowOf(x));
     }
     const near = g.bals.filter(b => isStart(y0, b.asof)).sort((a, b) => daysApart(a.asof, y0) - daysApart(b.asof, y0))[0];
-    g.from = near ? 'start' : g.bals.length ? 'now' : 'app';
-    g.base = near || g.bals[g.bals.length - 1] || { asof: '9999-12-31', rows: [...cur].filter(([, s]) => s.qty > 0).map(([key, s]) => ({ ...idOf(pf.find(p => groupOf(p) && idOf(p).key === key)), ...s })).filter(r => groupOf(r) === g) };
+    // 첫 거래 앞에는 주식이 없던 계좌는 그 전날의 빈 잔고에서 시작한다
+    g.zero = !near && (answers.zero.has(g.id) ? answers.zero.get(g.id) : !g.bals.length && look(g, y0).ok);
+    g.from = near || g.zero ? 'start' : g.bals.length ? 'now' : 'app';
+    if (g.from === 'app') g.look = look(g, y0);
+    if (g.zero) g.holes = g.holes.filter(h => h.from > addDay(y0, 1) || out.kept.some(x => x.g === g && x.day <= h.to));   // 거래가 없던 기간은 알리지 않는다
+    g.base = near || (g.zero && { asof: g.first && g.first <= y0 ? addDay(g.first, -1) : y0, rows: [] }) || g.bals[g.bals.length - 1] || { asof: '9999-12-31', rows: [...cur].filter(([key, s]) => s.qty > 0 && groupOf(cards.get(key)) === g).map(([key, s]) => ({ ...idOf(cards.get(key)), ...s })) };
     for (const r of g.base.rows) at(r).row = r;
     if (g.from !== 'start') for (const [key, v] of answers.now) { const k = keys.get(key); if (k) k.row = { ...k.row, qty: v.qty, avg: v.avg || (k.row || {}).avg || 0, fx: (k.row || {}).fx || 0, unsure: false }; }
-    const span = (k, a, b) => k.steps.filter(s => s.day > a && s.day <= b), sumOf = (k, a, b) => total(span(k, a, b), s => s.by), cut = (b, n) => b.asof > today || (!n && b.asof >= today) ? '9999-12-31' : cal.back(b.asof, n);
-    const next = g.from === 'start' && g.bals.filter(b => b !== g.base && b.asof > g.base.asof).pop(), rowIn = (b, k) => b.rows.find(r => idOf({ ...r, acct: g.acct }).key === k.key), same = (a, b) => Math.abs(a - b) < QTY_EPS;
+    const span = (k, a, b) => k.steps.filter(s => s.day > a && s.day <= b), sumOf = (k, a, b) => total(span(k, a, b), s => s.by), cut = (b, n) => cutOf(g, b, g.zero && b === g.base ? 0 : n);
+    const next = g.from === 'start' && g.bals.filter(b => b !== g.base && b.asof > g.base.asof).pop(), rowIn = (b, k) => b.rows.find(r => idOf({ ...r, acct: g.acct }).key === k.key);
     const first = (k, n, qty = k.row ? k.row.qty : 0) => { const c = cut(g.base, n); return cleanQty(qty + (c < y0 ? sumOf(k, c, y0) : -sumOf(k, y0, c))); };
+    // 시작할 때의 수량이 q이면 앱에 수량을 적은 날(모르면 첫 기록 전)의 수량과 맞는지
+    const asApp = (k, q) => { const a = then(k.key, y0), d = a.day > y0 ? a.day : y0; return [addDay(d, -1), d].some(to => same(q + sumOf(k, y0, to), a.qty)); };
     // 작년 말 수량이 q이고 잔고가 m일 앞까지의 거래를 담았을 때 얼마나 맞는지
-    const fine = (k, q, m) => q < k.need - QTY_EPS ? 0 : next ? +same(q + sumOf(k, y0, cut(next, m)), (rowIn(next, k) || { qty: 0 }).qty) : g.from === 'start' ? +same(q + k.sum, now(k.key).qty) : 1 + same(q, then(k.key).qty);
+    const fine = (k, q, m) => q < k.need - QTY_EPS ? 0 : next ? +same(q + sumOf(k, y0, cut(next, m)), (rowIn(next, k) || { qty: 0 }).qty) : g.from === 'start' ? +same(q + k.sum, now(k.key).qty) : 1 + asApp(k, q);
     const measure = k => {
       k.steps.sort(byDay);
       // 올해 거래만 더해 본 하루 끝 수량의 가장 낮은 값: 작년 말에 적어도 이만큼은 있었다 (작년 말 잔고를 알면 앱에 적힌 거래는 근거로 삼지 않는다)
@@ -2505,7 +2584,7 @@ function planAnew(job) {
     const recent = cal.back(g.end, 3), late = out.dropped.filter(x => x.g === g && !x.twin && x.t.type !== 'adjust' && x.day > recent);
     for (const [key, list] of groupBy(late, x => idOf(x.t).key)) {
       const k = keys.get(key) || { key, steps: [], row: null, need: 0, sum: 0 }, q = first(k, best.n), by = total(list, x => byOf(x.t)), row = next && (rowIn(next, k) || { qty: 0 });
-      const ok = n => next ? same(q + sumOf(k, y0, cut(next, best.m)) + n, row.qty) : g.from === 'start' ? same(q + k.sum + n, now(key).qty) : same(q - n, then(key).qty);
+      const ok = n => next ? same(q + sumOf(k, y0, cut(next, best.m)) + n, row.qty) : g.from === 'start' ? same(q + k.sum + n, now(key).qty) : asApp(k, q - n);
       if (list.some(x => k.steps.some(s => !s.app && s.day === x.day && s.kind === x.t.type)) || ok(0) || !ok(by)) continue;
       out.dropped = out.dropped.filter(x => !list.includes(x));
       for (const x of list) keep(x);
@@ -2524,7 +2603,7 @@ function planAnew(job) {
       else if (c <= y0 && (row ? row.avg > 0 : start > 0)) s = span(k, c, y0).reduce(stepOn, row ? { qty: row.qty, avg: row.avg, fx: row.fx || 0 } : ZERO_POS);
       if (!s || !fits(s.avg, c > y0 ? 15 : 90)) s = null;
       // 앱에 그 종목을 넣기 전에 사고판 것이 파일에 있으면 그만큼 거꾸로 푼다. 수량이 맞을 때만 믿는다
-      const told = answers.avg.get(k.key), app = then(k.key), was = [addDay(app.day || y0, -1), app.day, y0].reduce((got, d) => {
+      const told = answers.avg.get(k.key), app = then(k.key, y0), was = [addDay(app.day || y0, -1), app.day, y0].reduce((got, d) => {
         const list = d > y0 ? span(k, y0, d) : [];
         if (got || (d > y0 && !list.length) || !same(k.qty + total(list, x => x.by), app.qty)) return got;
         return list.length ? solveAvg(k.qty, list.map(x => x.kind === 'move' ? { ...x, qty: x.by } : x), app) || { avg: 0, fx: 0 } : app;
@@ -2544,17 +2623,16 @@ function planAnew(job) {
       if (p0 && p0.hidden) { const n = p0.split; Object.assign(k, { qty: Math.max(cleanQty(start * n), k.need), cut: n }); s.avg /= n; p0.close /= n; }
       k.more = k.need > start * (k.cut || 1) + QTY_EPS ? cleanQty(k.need - start * (k.cut || 1)) : 0;   // 작년 말 잔고에 적힌 것보다 더 판 몫
       if (k.more) out.more.push(k);
-      if (!p0) out.noClose.push(k);
-      Object.assign(k, { avg: s.avg, fx: us ? s.fx : 0, p0, v0: (p0 ? p0.close : s.avg) * k.qty * (us ? rate : 1), c0: s.avg * k.qty * (us ? s.fx : 1) });
+      Object.assign(k, { avg: s.avg, fx: us ? s.fx : 0, p0, split: p0 && !p0.hidden && p0.split });
       if (k.how === 'answer' || k.how === 'guess') guessed.push({ k, qty: k.qty, day: addDay(y0, 1), value: s.avg, ref: p0 ? p0.close : 0, answer: k.how === 'answer', sold: k.steps.some(x => x.day > y0 && x.kind === 'sell') });
     }
     // 조회기간이 적혀 있지 않은 파일: 앱에는 거래가 여럿인데 파일에는 한 건도 없는 달이 있으면 그 달의 파일이 빠졌을 수 있다
     if (!g.stated) for (const [month, list] of groupBy(out.dropped.filter(x => x.g === g && x.t.type !== 'adjust'), x => x.day.slice(0, 7))) if (list.length > 2 && ![...keys.values()].some(k => k.steps.some(s => !s.app && s.day.startsWith(month)))) out.thin.push({ g, month, n: list.length });
   }
   // 작년 말 종가. 그 뒤에 분할된 종목은 조회한 종가가 분할 뒤의 값으로 고쳐져 있으므로, 잔고 파일의 현재가나 거래 단가와 견주어 그때의 값으로 되돌린다
-  function priceAt(k) {
-    const { g, row } = k, typed = answers.close.get(k.key), h = hist[k.ticker + ':' + k.market] || {}, onDay = g.base.asof <= addDay(y0, 1), on = d => (closeOn(h, d) || {}).close || 0;
-    const own = g.from === 'start' && row && row.now > 0 && !row.avgWon && !row.won ? row.now : 0;
+  function priceAt(k, y0 = k.g.y0) {
+    const { g, row } = k, here = y0 === g.y0, rate = rateAt(y0), typed = answers.close.get(k.key), h = hist[k.ticker + ':' + k.market] || {}, onDay = g.base.asof <= addDay(y0, 1), on = d => (closeOn(h, d) || {}).close || 0;
+    const own = here && g.from === 'start' && row && row.now > 0 && !row.avgWon && !row.won ? row.now : 0;
     if (typed > 0) return { close: typed, typed: true };
     const { close } = closeFor(k, { hist, day: y0, rate, close: new Map(), old: null });
     if (!(close > 0)) return own ? { close: own } : null;
@@ -2566,6 +2644,7 @@ function planAnew(job) {
     if (own && onDay) return { close: own };   // 시세 서버의 값과 맞지 않으면 파일에 적힌 그날의 가격이 맞다
     if (seen && seen !== 1) return { close: close * seen, split: seen };
     if (corp && !seen) { const have = k.qty + total(k.steps.filter(s => s.day > y0 && s.day < corp.day), s => s.by); if (have > 0) return { close: close * (have + corp.by) / have, split: (have + corp.by) / have }; }
+    if (!here) return { close: close * (!seen && !k.steps.some(s => s.corp) && k.split || 1) };
     const later = g.from === 'start' && !corp && g.bals.filter(b => b !== g.base).pop(), r = later && later.rows.find(r => idOf({ ...r, acct: g.acct }).key === k.key), end = k.qty + k.sum, n = r && row && row.avg > 0 && r.avg > 0 && end > 0 ? splitOf(r.qty / end) : 0;
     return n && n !== 1 && Math.abs(row.avg / r.avg / n - 1) < 0.1 ? { close: close * n, split: n } : { close };
   }
@@ -2581,7 +2660,7 @@ function planAnew(job) {
       const c = { ...t, ...(left.length < trades.length && !t.tid && { tid: tidOf(e, t) }) };
       if (!groupOf(t)) return c;
       for (const f of ['noEffect', 'inAdj', 'lump', 'noPnl', 'cost', 'typedAt']) delete c[f];
-      if (dayIn(e, t) > y0) { Object.assign(c, codeOf(t)); keeps.add(c); return c; }
+      if (dayIn(e, t) > groupOf(t).y0) { Object.assign(c, codeOf(t)); keeps.add(c); return c; }
       c.noEffect = 'old';
       past.set(c, t.cost || snapOf(t));
       return c;
@@ -2593,10 +2672,10 @@ function planAnew(job) {
   for (const g of groups) {
     const list = [...g.keys.values()].filter(k => k.qty > 0);
     if (!list.length) continue;
-    let id = placeOf(y0, g.cls, 'end');
+    let id = placeOf(g.y0, g.cls, 'end');
     while (used.has(String(id))) id++;
     used.add(String(id));
-    log.push({ id: String(id), date: y0, time: '', title: `${year}년 시작 잔고`, desc: '', trades: list.map(k => { const t = { ...adjustTrade(k, k), firm: true, start: 1, ...(k.how === 'guess' && { guess: 1 }) }; takeSnap(t, ZERO_POS); return t; }) });
+    log.push({ id: String(id), date: g.y0, time: '', title: g.y0 === Y0 ? `${year}년 시작 잔고` : '시작 잔고', desc: '', trades: list.map(k => { const t = { ...adjustTrade(k, k), firm: true, start: 1, ...(k.how === 'guess' && { guess: 1 }) }; takeSnap(t, ZERO_POS); return t; }) });
   }
   const mine = new Map(groups.flatMap(g => [...g.keys])), states = new Map([...mine.keys()].map(key => [key, ZERO_POS]));
   for (const [key, chain] of chainsOf(log)) {
@@ -2616,9 +2695,22 @@ function planAnew(job) {
     journalLog = log;
     if (journalBaseline) journalBaseline = { ...journalBaseline, holdings: Object.fromEntries(Object.entries(journalBaseline.holdings || {}).filter(([key]) => !mine.has(key))) };
     checkCache = null;
-    const clip = p => { const events = p.events.filter(x => x.day > y0); return { ...p, events, range: events.length && p.range ? [p.range[0] > y0 ? p.range[0] : addDay(y0, 1), p.range[1]] : null }; };
-    res = planFiles({ ...job, parts: job.parts.filter(p => byId.has(homeOf(p) + '|' + p.cls)).map(clip).filter(p => p.events.length), balances: groups.flatMap(g => g.bals.filter(b => b !== g.base || g.from !== 'start')), anew: { y0 }, answers: { ...answers, keep: new Set(), hand: new Set() } });
+    const clip = (p, { y0 }) => { const events = p.events.filter(x => x.day > y0); return { ...p, events, range: events.length && p.range ? [p.range[0] > y0 ? p.range[0] : addDay(y0, 1), p.range[1]] : null }; };
+    res = planFiles({ ...job, parts: groups.flatMap(g => g.parts.map(p => clip(p, g))).filter(p => p.events.length), balances: groups.flatMap(g => g.bals.filter(b => b !== g.base || g.from !== 'start')), anew: true, answers: { ...answers, keep: new Set(), hand: new Set() } });
   } finally { ({ pf, journalLog, journalBaseline } = real); checkCache = null; }
+
+  // 손익을 세기 시작하는 날(기준일의 전날)의 수량과 평단, 그날의 종가
+  for (const [key, chain] of chainsOf(res.plan.log)) if (mine.has(key)) {
+    const k = mine.get(key), { y0 } = base.get(k.acct), c = startAt(ZERO_POS);
+    if (y0 === k.g.y0) continue;
+    for (const { e, t } of chain) if (dayIn(e, t) <= y0) stepTrade(c, t, e);
+    Object.assign(k, c.s, { p0: c.s.qty > 0 ? priceAt(k, y0) : null });
+  }
+  for (const k of mine.values()) if (k.qty > 0) {
+    const { rate } = base.get(k.acct), us = k.market === 'US';
+    if (!k.p0) out.noClose.push(k);
+    Object.assign(k, { v0: (k.p0 ? k.p0.close : k.avg) * k.qty * (us ? rate : 1), c0: k.avg * k.qty * (us ? k.fx : 1) });
+  }
 
   // ⑤ 지금 앱과 견준다
   const { plan } = res, seen = new Set(), accts = new Set(groups.map(g => g.acct));
@@ -2635,16 +2727,15 @@ function planAnew(job) {
   }
   for (const a of accts) delete plan.realized[a];   // 이 계좌들의 금액은 아래에서 통째로 새로 정한다
   Object.assign(res, { real: res.real.filter(r => !accts.has(r.acct)), noAvg: guessed.sort((a, b) => b.sold - a.sold), anew: out });
-  const rest = [...heldAt(year - 1, rate).values()].filter(x => accts.has(x.acct) && x.qty > 0 && !groupOf(x));
   out.mine = mine;
-  for (const acct of accts) out.accts.push(yearOfAcct(acct, { job, out, res, rest: rest.filter(x => x.acct === acct) }));
+  for (const acct of accts) out.accts.push(yearOfAcct(acct, { job, out, res, rest: restAt(acct, base.get(acct).y0) }));
   return res;
 }
 
-// 한 계좌의 올해 숫자. 금년 손익이 (지금 평가금액 + 판 금액 − 산 금액 + 배당금 − 작년 말 평가금액)이 되도록 '작년 말 손익액'을 정한다.
+// 한 계좌의 올해 숫자. 금년 손익이 (지금 평가금액 + 판 금액 − 산 금액 + 배당금 − 작년 말 평가금액)이 되도록 '작년 말 손익액'을 정한다 (기준일을 정한 계좌는 작년 말 대신 그 전날).
 // 평단이 틀려도 이 합계는 그대로다. 파일이 없는 시장과 비상장 종목(rest)은 앱의 기록과 그때의 종가로 계산한다
 function yearOfAcct(acct, { job, out, res, rest }) {
-  const { y0, rate, mine } = out, { hist, answers } = job, a = { acct, groups: out.groups.filter(g => g.acct === acct), start: 0, buys: 0, sells: 0, moves: 0, realized: 0, held: 0, restStart: 0, restCost: 0, restReal: 0, restBuys: 0, restSells: 0, rest: [], late: rest.filter(x => x.fresh), stocks: new Map(), us: false, usd: 0, won: 0, feeUsd: 0, fee: 0 };
+  const { mine } = out, { from, y0, rate, first } = out.base.get(acct), { hist, answers } = job, a = { acct, from, y0, first, groups: out.groups.filter(g => g.acct === acct), start: 0, buys: 0, sells: 0, moves: 0, realized: 0, held: 0, restStart: 0, restCost: 0, restReal: 0, restBuys: 0, restSells: 0, rest: [], late: rest.filter(x => x.fresh), stocks: new Map(), us: false, usd: 0, won: 0, feeUsd: 0, fee: 0 };
   const wonAt = (k, day) => { const c = k.cls === 'GOLD' || k.cls === 'SILVER' ? closeFor(k, { hist, day, rate: rateOn(job, day) || usdkrw, close: new Map(), old: null }).close || 0 : (closeOn(hist[k.ticker + ':' + k.market] || {}, day) || {}).close || 0; return c * (k.market === 'US' ? rateOn(job, day) || usdkrw : 1); };
   for (const k of mine.values()) if (k.acct === acct && k.qty > 0) { a.start += k.v0; if (k.market === 'US') a.us = true; }
   for (const e of res.plan.log) for (const t of (e.trades || [])) {
@@ -2670,7 +2761,7 @@ function yearOfAcct(acct, { job, out, res, rest }) {
   // 거래가 아닌데 수량이 바뀐 곳: 입고·출고는 그날의 시세로 들어오고 나간 것으로, 분할은 금액이 그대로인 것으로 본다
   for (const c of res.checks) {
     const { k, was, now, day } = c, worth = s => s.qty * s.avg * (k.market === 'US' ? s.fx || rate : 1), by = cleanQty(now.qty - was.qty), px = wonAt(k, day), cost = worth(now) - worth(was);
-    if (k.acct !== acct || !mine.has(k.key) || c.how === 'ok' || !by) continue;
+    if (k.acct !== acct || !mine.has(k.key) || c.how === 'ok' || !by || day <= y0) continue;
     const list = c.how === 'move' ? k.file.filter(x => isMove(x) && x.day === day) : [], sold = list.filter(x => x.kind === 'offer' && x.price > 0), paid = total(sold, x => x.price * flowOf(x)) * (k.market === 'US' ? rateOn(job, day) || usdkrw : 1);
     if (c.how === 'move') { const qty = total(list.filter(x => x.kind !== 'corp' && !sold.includes(x)), flowOf); a.moves += paid + (qty ? px ? qty * px : cost - paid : 0); continue; }
     if (was.qty > 0 && now.qty > 0 && Math.abs(worth(now) / worth(was) - 1) < 0.05 && ![0, 1].includes(splitOf(now.qty / was.qty))) continue;   // 파일에 분할 줄이 없는 분할
@@ -2683,7 +2774,7 @@ function yearOfAcct(acct, { job, out, res, rest }) {
     Object.assign(x, { p0: p.close > 0 ? p : null, v0: p.close > 0 ? p.close * x.qty * (x.market === 'US' ? rate : 1) : x.cost });
   }
   // 올해 앱에 '종목 추가'로 넣은 종목(late)은 작년 말에도 있었는지 기록만으로는 모른다. 앱에 적어 둔 작년 말 평가금액과 맞아떨어지면 있었던 것으로 보고, 화면에서 바꿀 수 있게 한다
-  const eval0 = (yearAccounts.find(x => (x.name || '') === acct) || {}).yearEndEval || 0, gap = eval0 - a.start - total(rest.filter(x => !x.fresh), x => x.v0), sum = total(a.late, x => x.v0), fits = eval0 > 0 && Math.abs(gap - sum) < Math.abs(gap) && Math.abs(gap - sum) < eval0 * 0.1;
+  const ya = yearAccounts.find(x => (x.name || '') === acct) || {}, eval0 = ((ya.from || '') === from ? ya : !from && ya.fromWas || {}).yearEndEval || 0, gap = eval0 - a.start - total(rest.filter(x => !x.fresh), x => x.v0), sum = total(a.late, x => x.v0), fits = eval0 > 0 && Math.abs(gap - sum) < Math.abs(gap) && Math.abs(gap - sum) < eval0 * 0.1;
   for (const x of a.late) x.on = answers.held && answers.held.has(x.key) ? answers.held.get(x.key) : fits;
   a.rest = rest.filter(x => !x.fresh || x.on);
   for (const x of a.rest) {
@@ -2691,12 +2782,18 @@ function yearOfAcct(acct, { job, out, res, rest }) {
     a.restStart += x.v0; a.restCost += x.cost;
     if (x.market === 'US') a.us = true;
   }
-  a.set = { yearEndEval: Math.round(a.start + a.restStart), yearEndPnl: Math.round(a.start + a.buys + a.moves - a.sells + a.realized - a.held + a.restStart - a.restCost), yearEndFx: a.us ? rate : 0, realized: Math.round(a.realized + a.restReal), yearNetFlow: 0, flowAuto: true };
+  const had = Math.round(a.start + a.buys + a.moves - a.sells + a.realized - a.held + a.restStart - a.restCost);   // 시작할 때 가진 것이 없었으면 나 있던 손익도 없다 (종목마다 원 단위로 맞추며 생긴 몇 원은 버린다)
+  a.set = { yearEndEval: Math.round(a.start + a.restStart), yearEndPnl: a.start || a.restStart || Math.abs(had) > 100 ? had : 0, yearEndFx: a.us ? rate : 0, realized: Math.round(a.realized + a.restReal), yearNetFlow: 0, flowAuto: true };
+  // 기준일 앞의 거래를 나중에 고치면 앱이 시작 금액도 함께 고칠 수 있게, 그날의 1주 가격(원)을 적어 둔다
+  // (빼기 표가 붙은 가격이나 0 = 그날 가지고 있던 것으로 세지 않은 종목)
+  if (from) a.px = Object.fromEntries([...[...mine.values()].filter(k => k.acct === acct), ...rest].map(k => { const off = k.fresh && !k.on && rest.includes(k), v = ((k.p0 || closeFor(k, { hist, day: y0, rate, close: new Map(), old: null }) || {}).close || 0) * (k.market === 'US' ? rate : 1); return [priceKey(k), +(off ? -v : v).toFixed(4), off]; }).filter(([, v, off]) => off || v > 0).map(([key, v]) => [key, v]));
+  a.typed = eval0;
   return a;
 }
 
 // 새로 만든 뒤의 일별 금년 손익을 1월 1일부터 그날그날의 종가로 다시 그린다 → [{ date, value }].
-// 오늘의 금년 손익에서, 그날 뒤로 오르내린 평가금액과 사고판 금액을 빼므로 오늘 값과 그대로 이어진다 (파일이 없는 계좌는 앱의 기록으로)
+// 오늘의 금년 손익에서, 그날 뒤로 오르내린 평가금액과 사고판 금액을 빼므로 오늘 값과 그대로 이어진다 (파일이 없는 계좌는 앱의 기록으로).
+// 기준일이 1월 1일보다 늦은 계좌는 기준일 앞의 날들에 아무것도 더하지 않는다
 function redraw({ y0, accts }, hist) {
   const made = new Set(accts.map(a => a.acct)), last = addDay(new Date().toISOString().slice(0, 10), -1), days = [], rows = new Map();
   for (let d = addDay(y0, 1); d <= last; d = addDay(d, 1)) days.push(d);
@@ -2730,10 +2827,12 @@ function redraw({ y0, accts }, hist) {
     for (const x of moves) if (x.won === null) x.won = x.by * price[Math.max(0, Math.min(days.length - 1, days.indexOf(x.day) < 0 ? days.length - 1 : days.indexOf(x.day)))];
     let have = cleanQty(qty - total(moves, x => x.by)), later = total(moves, x => x.won);   // later = 그날 뒤에 산 금액 − 판 금액
     i = 0;
-    days.forEach((d, n) => { for (; i < moves.length && moves[i].day <= d; i++) { have = cleanQty(have + moves[i].by); later -= moves[i].won; } sums[n] += Math.max(0, have) * price[n] - now + later; });
+    const back = days.map((d, n) => { for (; i < moves.length && moves[i].day <= d; i++) { have = cleanQty(have + moves[i].by); later -= moves[i].won; } return Math.max(0, have) * price[n] - now + later; });
+    const at0 = days.findIndex(d => d >= appStart(s.acct || ''));
+    if (at0 >= 0) back.forEach((v, n) => { sums[n] += back[Math.max(n, at0)]; });
   }
-  const today = total([...yearNow().rows.values()], r => r.gain - divNow(r.name));   // 배당금은 받은 날부터 더한다
-  return days.map((d, n) => ({ date: d, value: Math.round(today + sums[n] + divBetween(y0, d)) }));
+  const today = total([...yearNow().rows.values()].filter(r => appStart(r.name) <= last), r => r.gain - divNow(r.name));   // 배당금은 받은 날부터 더한다
+  return days.map((d, n) => ({ date: d, value: Math.round(today + sums[n] + (canFrom() ? divUntil(d) : divBetween(y0, d))) }));
 }
 
 // ── 8-3. 한 해를 새로 만드는 화면 ──
@@ -2745,6 +2844,8 @@ function yearFor(days) {
   const open = openYear(), last = yearHistory[yearHistory.length - 1], years = [...groupBy(days.filter(Boolean), yearOf)].sort((a, b) => b[1].length - a[1].length || b[0] - a[0]).map(x => x[0]), main = years[0] || anewYear();
   if (emptyApp() && !yearHistory.length) return { year: Math.max(2026, main), years };
   if (F.pick === open || (main >= open && (years.includes(open) || !years.length))) return { year: open, years };
+  // 지난해 거래가 더 많아도 올해 거래가 있거나, 지난해 10월 뒤의 거래뿐이면 올해를 새로 만드는 것이다 (지난해를 앱에서 정산하지 않았을 때)
+  if (!last && main === open - 1 && (years.includes(open) || (canFrom() && days.every(d => !d || d >= lastFall(open))))) return { year: open, years };
   return { year: main, years, shut: main > open ? 'early' : last && last.year === main ? 'settled' : 'old' };
 }
 // 기준일이 분명하지 않은 잔고 파일이 작년 말 것인지 지금 것인지: 적힌 현재가 → 작년 말이라고 한 파일 이름 → 거래와 이어지는 쪽 → 파일 이름이나 조회일의 날짜. 모르면 '' (골라 달라고 한다)
@@ -2765,13 +2866,19 @@ function countAnew(deals) {
   for (const p of F.parts) if (p.t.type === 'balance') { const day = setOf(p).asof || (!p.soft && p.told) || balanceDay(p, deals); Object.assign(p, { vague: !day, asof: day || F.today }); }
   if (shut) return;
   F.mixed = mixedGold({ hist: F.hist, year });
-  F.res = withoutMixed(F.mixed, () => planAnew({ year, parts: deals, balances: gatherBalances(), hist: F.hist, cal: F.cal, today: F.today, answers: F.ans }));
+  const guess = F.mixed ? [...F.mixed.keys].filter(([, k]) => k.start).map(([key]) => key) : [];   // 섞인 채로 거꾸로 푼 시작 잔고는 작년부터 있었다는 근거가 아니다
+  F.res = withoutMixed(F.mixed, () => planAnew({ year, guess, parts: deals, balances: gatherBalances(), hist: F.hist, cal: F.cal, today: F.today, answers: F.ans }));
   F.holes = F.res.anew.groups.flatMap(g => g.holes);
   F.far = farOff();
   F.costs = costsOf();
   const on = new Set(F.res.anew.groups.map(g => g.id));
-  F.divs = planDivs({ parts: deals.filter(p => isUsed(p) && on.has(homeOf(p) + '|' + p.cls)), rate: day => rateOn(F, day), today: F.today, answers: F.ans.div, anew: true });
+  F.divs = planDivs({ parts: deals.filter(p => isUsed(p) && on.has(homeOf(p) + '|' + p.cls)), rate: day => rateOn(F, day), today: F.today, answers: F.ans.div, anew: true, since: sinceOf });
 }
+// 이 계좌의 손익이 0에서 시작하는 날. 새로 만드는 계좌는 이번에 정한 기준일의 전날
+const sinceOf = acct => { const b = F.anew && F.res && F.res.anew.base.get(acct); return b ? b.y0 : appStart(acct); };
+const korDay = d => `${d.slice(0, 4) === String(F.year) ? '' : +d.slice(2, 4) + '년 '}${+d.slice(5, 7)}월 ${+d.slice(8)}일`, lineDay = d => d.slice(0, 4) === String(F.year) ? shortDate(d) : longDay(d).slice(2);
+const startText = a => a.from ? korDay(a.y0) : `${F.year - 1}년 말`;   // 손익이 0에서 시작하는 날
+const beganText = g => !g.first || g.first > F.res.anew.y0 ? '올해' : `${+g.first.slice(2, 4)}년 ${+g.first.slice(5, 7)}월에`;
 
 // 지금 가격(원): 화면의 시세 → 받아 둔 마지막 종가 → 산 값
 function priceNow(p) {
@@ -2782,7 +2889,7 @@ function priceNow(p) {
 }
 // 새로 만든 뒤 한 계좌의 금년 손익과 그 셈
 function gainOf(a) {
-  const { y0 } = F.res.anew, wonAvg = (s, m) => s.avg * (m === 'US' ? s.fx || usdkrw : 1), mine = F.res.plan.positions.filter(p => p.acct === a.acct), keys = new Set(mine.map(p => p.key));
+  const { y0 } = a, wonAvg = (s, m) => s.avg * (m === 'US' ? s.fx || usdkrw : 1), mine = F.res.plan.positions.filter(p => p.acct === a.acct), keys = new Set(mine.map(p => p.key));
   const all = [...mine, ...[...new Set(pf.filter(s => (s.acct || '') === a.acct && !keys.has(tradeKey(s))).map(tradeKey))].map(key => { const [s] = holdingsOf(key); return { key, ticker: canonTicker(s.ticker, s.market), market: s.market, name: s.name, after: heldState(key) }; })].filter(p => p.after.qty > QTY_EPS);
   const value = total(all, p => p.after.qty * priceNow(p)), held = total(all, p => p.after.qty * wonAvg(p.after, p.market)), div = divBetween(y0, '9999', F.divs.list.filter(d => !d.off), a.acct);
   const gain = value - held - a.set.yearEndPnl + a.set.realized + div, start = a.set.yearEndEval, buys = a.buys + a.restBuys, sells = a.sells + a.restSells;
@@ -2797,36 +2904,55 @@ function bridge(g) {
   const { a } = g, us = a.stocks.size && [...a.stocks.values()].some(s => s.market === 'US'), kr = [...a.stocks.values()].some(s => s.market !== 'US'), fee = a.fee + a.feeUsd;
   const sold = [...a.stocks.values()].sort((x, y) => x.won - y.won), one = s => s.market === 'US' ? dollar(s.amt - s.cost) : won(Math.round(s.amt - s.cost));
   const unknown = [...F.res.anew.mine.values()].filter(k => k.acct === a.acct && k.qty > 0 && k.how === 'guess' && a.stocks.has(k.key));
-  return `<div class="check-help">증권사의 '실현손익'은 판 종목만, <b>처음 산 가격</b>부터 셉니다. 앱의 ${F.year}년 손익은 가진 종목까지, <b>${F.year}년 1월 1일</b>부터 셉니다. 그래서 두 숫자는 원래 다릅니다.</div>`
+  return `<div class="check-help">증권사의 '실현손익'은 판 종목만, <b>처음 산 가격</b>부터 셉니다. 앱의 ${F.year}년 손익은 가진 종목까지, <b>${a.from ? korDay(a.from) : `${F.year}년 1월 1일`}</b>부터 셉니다. 그래서 두 숫자는 원래 다릅니다.</div>`
     + (us ? pair('판 종목의 실현손익 (달러)', dollar(a.usd)) + (a.feeUsd ? pair('수수료·세금까지 빼면', dollar(a.usd - a.feeUsd)) : '') : '')
     + (kr && us ? pair('판 국내 종목의 실현손익', won(Math.round(a.won))) : '')
     + pair(us ? '원화로 (그날그날의 환율)' : '판 종목의 실현손익', won(a.set.realized)) + (!us && a.fee ? pair('수수료·세금까지 빼면', won(Math.round(a.set.realized - a.fee))) : '')
     + pair('+ 지금 가진 종목의 평가손익', won(Math.round(g.value - g.held)))
-    + pair(`− ${F.year - 1}년까지 나 있던 손익`, won(a.set.yearEndPnl)) + (g.div ? pair('+ 배당금', won(Math.round(g.div))) : '') + pair(`= ${F.year}년 손익`, `<span class="${tone(g.gain)}">${won(Math.round(g.gain))}</span>`)
+    + pair(`− ${a.from ? korDay(a.y0) : `${F.year - 1}년`}까지 나 있던 손익`, won(a.set.yearEndPnl)) + (g.div ? pair('+ 배당금', won(Math.round(g.div))) : '') + pair(`= ${F.year}년 손익`, `<span class="${tone(g.gain)}">${won(Math.round(g.gain))}</span>`)
     + (fee ? '' : sub('파일에 수수료가 적혀 있지 않아 수수료를 빼지 않은 금액입니다', 'margin-top:6px'))
     + (sold.length ? sub(`앱은 산 가격을 평균으로 셉니다. 먼저 산 것부터 판 것으로 세는 증권사와는 실현손익이 조금 다를 수 있습니다. ${F.year}년 손익은 어느 쪽이든 같습니다`, 'margin-top:6px') : '')
-    + (unknown.length ? sub(`산 가격을 모르는 ${unknown.length}종목(${listOf(unknown.map(k => k.name), 3)})은 작년 말 종가로 샀다고 보았습니다. 실현손익은 증권사와 다르지만 ${F.year}년 손익은 그대로 맞습니다`, 'margin-top:6px') : '')
+    + (unknown.length ? sub(`산 가격을 모르는 ${unknown.length}종목(${listOf(unknown.map(k => k.name), 3)})은 ${a.from ? korDay(a.y0) : '작년 말'} 종가로 샀다고 보았습니다. 실현손익은 증권사와 다르지만 ${F.year}년 손익은 그대로 맞습니다`, 'margin-top:6px') : '')
     + (sold.length ? fold('sold' + a.acct, `판 종목 ${sold.length}개`, sold.map(s => `<div class="bk-line"><span>${esc(s.name)}</span><span>${fmtQty(s.qty, s.market)} · ${one(s)}</span></div>`).join('')) : '');
 }
-// 1월 1일 잔고와 거래를 더한 것이 지금 잔고와 같은지
+// 시작 잔고와 거래를 더한 것이 지금 잔고와 같은지
 function proofOf(a) {
-  const { res } = F, mine = res.checks.filter(c => c.k.acct === a.acct && !c.typed && ['ok', 'avg', 'balance'].includes(c.how)), off = mine.filter(c => c.how === 'balance'), both = a.groups.some(g => g.from === 'start' && g.bals.length > 1), ok = new Set(mine.map(c => c.k.key)).size - new Set(off.map(c => c.k.key)).size;
+  const { res } = F, mine = res.checks.filter(c => c.k.acct === a.acct && !c.typed && ['ok', 'avg', 'balance'].includes(c.how)), off = mine.filter(c => c.how === 'balance'), both = a.groups.some(g => g.from === 'start' && g.bals.some(b => b !== g.base)), from = a.groups.every(g => g.zero) ? '파일의 거래를 처음부터 더하니' : `${a.from ? '시작' : '1월 1일'} 잔고에 거래를 더하니`, ok = new Set(mine.map(c => c.k.key)).size - new Set(off.map(c => c.k.key)).size;
   if (off.length || !a.groups.length) return '';
-  if (both && ok) return sub(`✓ 1월 1일 잔고에 거래를 더하니 지금 잔고와 같습니다 (${ok}종목)`, 'margin-top:8px;color:var(--up)');
+  if (both && ok) return sub(`✓ ${from} 지금 잔고와 같습니다 (${ok}종목)`, 'margin-top:8px;color:var(--up)');
   const moved = res.plan.positions.filter(p => p.acct === a.acct && res.anew.mine.has(p.key) && qtyMoved(p)).length;
-  return a.groups.every(g => g.from === 'start') && !moved ? sub('✓ 1월 1일 잔고에 거래를 더하니 지금 앱의 수량과 같습니다', 'margin-top:8px;color:var(--up)') : '';
+  return a.groups.every(g => g.from === 'start') && !moved ? sub(`✓ ${from} 지금 앱의 수량과 같습니다`, 'margin-top:8px;color:var(--up)') : '';
+}
+// 1월 1일(기준일)에 가진 주식이 없던 계좌로 본 까닭과, 아니면 바꾸는 단추
+function zeroNote(a) {
+  const { y0 } = F.res.anew, jan = a.from ? korDay(a.y0) : '1월 1일';
+  return a.groups.map(g => {
+    const part = a.groups.length > 1 ? `${PART_KO[g.cls]}: ` : '', day = g.first && korDay(g.first), none = g.from === 'now' && g.first && ![...g.keys.values()].some(k => k.qty > 0);
+    if (none) return sub(`${part}${day}에 거래를 시작한 계좌입니다. 지금 잔고에서 거래를 거꾸로 빼니 그 전에는 주식이 없었습니다`, 'margin-top:8px');
+    if (!g.zero) return '';
+    // 조회기간이 첫 거래 무렵에야 시작하는 파일이면 그 앞의 거래가 빠졌을 수도 있다
+    const cut = g.stated && g.first && g.spans[0][0] > addDay(a.y0, 7) && g.first <= addDay(g.spans[0][0], 7) ? ` 파일에는 ${korDay(g.spans[0][0])}부터의 거래만 있으니, 그 전에 사고판 것이 있으면 그 기간의 거래내역도 더해 주세요.` : '';
+    return sub(part + (!day ? `${jan}에 가진 주식이 없던 계좌로 보았습니다.` : `${day}에 거래를 시작한 계좌로 ${g.first <= a.y0 ? `보고, 그때부터의 거래를 이어 ${jan} 수량을 구했습니다.` : '보았습니다. 그래서 1월 1일 잔고가 없어도 됩니다.'}`) + cut, 'margin-top:8px') + `<div class="check-btns" style="margin-top:4px">${btn(g.first && g.first <= y0 ? '그 전부터 있던 계좌입니다' : '작년부터 있던 계좌입니다', 'zero', g.id, '-')}</div>`;
+  }).join('');
+}
+// 계좌의 기준일: 이날부터의 손익을 올해 손익에 넣는다
+function sinceBox(a) {
+  if (!canFrom()) return '';
+  const { min, max } = F.res.anew, y = F.year, jan = `${y}-01-01`, first = a.first && a.first !== jan ? a.first : '';
+  return fold('since' + a.acct, `기준일 ${a.from ? `${korDay(a.from)}${a.from === first ? ' (첫 거래일)' : ''}` : '1월 1일'}`, `<div class="check-help">이날부터의 손익을 ${y}년 손익에 넣습니다. 1월 1일보다 앞으로 정하면 그날부터의 거래내역도 있어야 합니다.</div><div class="check-btns">${btn(`${y}년 1월 1일`, 'since', a.acct, '', !a.from)}${first ? btn(`첫 거래일 ${korDay(first)}`, 'since', a.acct, first, a.from === first) : ''}${dateBox('sinceDay', a.from || jan, a.acct, `style="font-size:13px;padding:6px 8px" aria-label="기준일" min="${min}" max="${max}"`)}</div>`);
 }
 function acctCard(g, was) {
   const { a } = g, y = F.year, old = was.get(a.acct), known = a.rest.filter(x => !x.fresh), left = known.length ? `파일이 없는 ${known.length}종목(${listOf(known.map(x => x.name), 4)})은 앱의 기록으로 계산했습니다` : '';
-  const typed = old && old.was > 0 && g.start > 0 && Math.abs(old.was / g.start - 1) > 0.005 ? sub(`앱에 적혀 있던 금액은 ${cash(old.was)}`, 'text-align:right') : '';
-  const late = a.late.length ? fold('late' + a.acct, `파일에 없는 종목 ${a.late.length}개: ${y}년 1월 1일에도 가지고 계셨나요?`, `<div class="check-help">올해 앱에 직접 넣으신 종목이라 언제 사셨는지 앱이 모릅니다. 체크하면 1월 1일부터의 손익만, 풀면 산 가격부터의 손익을 셉니다.</div>` + a.late.map(x => `<label class="bk-line"><span><input type="checkbox"${x.on ? ' checked' : ''} onchange="broker.act('held',this)" data-id="${esc(x.key)}"> ${esc(x.name)}</span><span>${fmtQty(x.qty, x.market)}</span></label>`).join(''), true) : '';
+  const typed = a.typed > 0 && g.start > 0 && Math.abs(a.typed / g.start - 1) > 0.005 ? sub(`앱에 적혀 있던 금액은 ${cash(a.typed)}`, 'text-align:right') : '';
+  const late = a.late.length ? fold('late' + a.acct, `파일에 없는 종목 ${a.late.length}개: ${a.from ? korDay(a.y0) : `${y}년 1월 1일`}에도 가지고 계셨나요?`, `<div class="check-help">앱에 직접 넣으신 종목이라 언제 사셨는지 앱이 모릅니다. 체크하면 ${a.from ? '그날' : '1월 1일'}부터의 손익만, 풀면 산 가격부터의 손익을 셉니다.</div>` + a.late.map(x => `<label class="bk-line"><span><input type="checkbox"${x.on ? ' checked' : ''} onchange="broker.act('held',this)" data-id="${esc(x.key)}"> ${esc(x.name)}</span><span>${fmtQty(x.qty, x.market)}</span></label>`).join(''), true) : '';
   return card(`<div style="display:flex;justify-content:space-between;gap:10px"><b>${esc(acctName(a.acct))}</b><span>${y}년 손익</span></div><div class="yr-big ${tone(g.gain)}" style="text-align:right">${won(Math.round(g.gain))}</div>${old ? sub(`지금 앱에는 ${won(Math.round(old.gain))}`, 'text-align:right;margin-bottom:6px') : ''}`
-    + pair('지금 평가금액', cash(g.value)) + pair('+ 올해 판 금액', cash(g.sells)) + pair('− 올해 산 금액', cash(g.buys)) + (g.div ? pair('+ 받은 배당금 (세금 뺀 것)', cash(g.div)) : '') + (Math.abs(g.other) > 1 ? pair('− 입고·출고 등', won(g.other)) : '') + pair(`− ${y - 1}년 말 평가금액`, cash(g.start)) + typed
-    + proofOf(a) + (left ? sub(left, 'margin-top:6px') : '') + late + fold('hts' + a.acct, '증권사의 실현손익과 견주기', bridge(g), a.us), '');
+    + pair('지금 평가금액', cash(g.value)) + pair(a.from ? '+ 판 금액' : '+ 올해 판 금액', cash(g.sells)) + pair(a.from ? '− 산 금액' : '− 올해 산 금액', cash(g.buys)) + (g.div ? pair('+ 받은 배당금 (세금 뺀 것)', cash(g.div)) : '') + (Math.abs(g.other) > 1 ? pair('− 입고·출고 등', won(g.other)) : '') + pair(`− ${startText(a)} 평가금액`, cash(g.start)) + typed
+    + proofOf(a) + zeroNote(a) + (left ? sub(left, 'margin-top:6px') : '') + late + sinceBox(a) + fold('hts' + a.acct, '증권사의 실현손익과 견주기', bridge(g), a.us), '');
 }
-const closeBoxes = list => '<div class="check-help">이 종목들은 작년 말 종가를 찾지 못했습니다. 비워 두면 산 가격으로 계산합니다. 미국 주식은 달러로 적어 주세요.</div>' + list.map(k => {
-  const mine = F.ans.close.get(k.key);
-  return `<div class="bk-avg"><span>${who(k)}<br><small>작년 말 ${fmtQty(k.qty, k.market)}</small></span><input class="q-box" type="text" inputmode="decimal" data-comma aria-label="${esc(stockLabel(k))} 작년 말 종가" oninput="broker.act('closing',this)" data-id="${esc(k.key)}" value="${mine ? fmtNum(mine) : ''}" placeholder="작년 말 종가"></div>`;
+const baseText = acct => { const b = F.res.anew.base.get(acct); return b && b.from ? korDay(b.y0) : '작년 말'; };   // '작년 말' 또는 기준일의 전날
+const closeBoxes = list => '<div class="check-help">이 종목들은 그날의 종가를 찾지 못했습니다. 비워 두면 산 가격으로 계산합니다. 미국 주식은 달러로 적어 주세요.</div>' + list.map(k => {
+  const mine = F.ans.close.get(k.key), end = baseText(k.acct);
+  return `<div class="bk-avg"><span>${who(k)}<br><small>${end} ${fmtQty(k.qty, k.market)}</small></span><input class="q-box" type="text" inputmode="decimal" data-comma aria-label="${esc(stockLabel(k))} ${end} 종가" oninput="broker.act('closing',this)" data-id="${esc(k.key)}" value="${mine ? fmtNum(mine) : ''}" placeholder="${end} 종가"></div>`;
 }).join('') + `<div class="check-btns">${btn('적은 종가로 다시 계산', 'avg')}</div>`;
 
 // 정산한 해처럼 그대로는 새로 만들 수 없을 때
@@ -2850,13 +2976,21 @@ function anewView() {
 
   // 확인할 것
   for (const g of A.groups) { const l = A.dropped.filter(x => x.g === g && x.t.type !== 'adjust'), n = l.filter(x => x.twin).length; if (l.length >= 5 && n < l.length * 0.3) warn(`'${esc(acctName(g.acct))}' ${PART_KO[g.cls]}의 파일이 맞나요?`, `앱에 적힌 ${y}년 거래 ${l.length}건 가운데 ${n}건만 이 파일에 있습니다. 다른 계좌의 파일이면 위에서 계좌를 바꿔 주세요. 맞는 파일이면 그대로 두시면 됩니다.`); }
-  const now = A.groups.filter(g => g.from === 'app'), late = A.groups.filter(g => g.from === 'now' && !isStart(A.y0, g.base.asof) && g.base.asof < addDay(F.today, -10));
-  if (now.length) warn(`${now.map(g => `'${esc(acctName(g.acct))}' ${PART_KO[g.cls]}`).join(', ')}의 잔고 파일이 없습니다`, `지금 앱에 적힌 수량이 맞다고 보고, 올해 거래를 거꾸로 빼서 1월 1일 수량을 구했습니다. 앱의 수량이 틀렸을 수 있으니 <b>1월 1일 잔고</b>나 <b>지금 잔고</b> 파일을 더해 주세요.`);
+  const late = A.groups.filter(g => g.from === 'now' && !isStart(A.y0, g.base.asof) && !isStart(g.y0, g.base.asof) && g.base.asof < addDay(F.today, -10));
+  for (const g of A.groups.filter(g => g.from === 'app')) {
+    const { held, short } = g.look, why = F.ans.zero.has(g.id) ? '' : held.length ? `앱에는 있는데 파일에는 산 기록이 없거나 모자란 종목이 ${held.length}개 있어 (${listOf(held, 3)}) 작년부터 있던 계좌로 보았습니다. ` : `산 것보다 더 판 종목이 ${short.length}개 있어 (${listOf(short, 3)}) 작년부터 있던 계좌로 보았습니다. `;
+    warn(`'${esc(acctName(g.acct))}' ${PART_KO[g.cls]}의 잔고 파일이 없습니다`, `${why}지금 앱에 적힌 수량에서 파일의 거래를 거꾸로 빼서 ${g.y0 === A.y0 ? '1월 1일' : korDay(g.y0)} 수량을 구했습니다. 앱의 수량이 틀렸을 수 있으니 <b>1월 1일 잔고</b>나 <b>지금 잔고</b> 파일을 더해 주세요.`, btn(`${beganText(g)} 시작한 계좌입니다`, 'zero', g.id, '+'));
+  }
+  // 파일만 보면 1월 1일에 주식이 없던 계좌인데 앱에는 작년 말 평가금액이 적혀 있다
+  for (const { a, start } of gains) {
+    const list = a.groups.filter(g => g.zero && !F.ans.zero.has(g.id)), ids = list.map(g => g.id).join('\n'), gap = a.typed - start;
+    if (list.length && gap > Math.max(100000, a.typed * 0.05)) warn(`'${esc(acctName(a.acct))}' 계좌는 ${beganText(list[0])} 시작한 계좌인가요?`, `파일로는 ${startText(a)}에 가진 주식이 ${start > 0 ? `${cash(start)}어치입니다` : '없습니다'}. 그런데 앱에는 ${startText(a)} 평가금액이 ${cash(a.typed)}으로 적혀 있습니다. 전부터 있던 계좌면 <b>1월 1일 잔고</b> 파일을 더해 주세요.`, btn(`${beganText(list[0])} 시작한 계좌입니다`, 'zero', ids, '+') + btn('전부터 있던 계좌입니다', 'zero', ids, '-'));
+  }
   // 같은 계좌에 파일이 없는 시장의 주식도 있다
   for (const a of A.accts) for (const [cls, list] of groupBy(pf.filter(s => (s.acct || '') === a.acct && s.qty > QTY_EPS && ['KR', 'US'].includes(s.market) && !a.groups.some(g => g.cls === s.market) && !A.waiting.some(g => g.id === a.acct + '|' + s.market)), s => s.market)) warn(`'${esc(acctName(a.acct))}' 계좌의 ${PART_KO[cls]} 파일이 없습니다`, `${list.length}종목(${listOf(list.map(s => s.name || s.ticker), 5)})은 앱의 기록으로 계산합니다. 이 계좌의 ${PART_KO[cls]} 거래내역과 1월 1일 잔고도 함께 고르시면 더 정확합니다.`);
   for (const [acct, list] of groupBy(res.checks.filter(c => c.how === 'balance' && !c.typed && res.anew.mine.has(c.k.key)), c => c.k.acct)) warn(`'${esc(acctName(acct))}' 거래를 더해도 지금 잔고와 다른 종목 ${list.length}개`, `${list.slice(0, 8).map(c => `${esc(c.k.name)}: 거래로는 ${fmtQty(c.was.qty, c.k.market)}, 잔고는 ${fmtQty(c.now.qty, c.k.market)}`).join('<br>')}${list.length > 8 ? `<br>외 ${list.length - 8}개` : ''}<br>빠진 거래가 있는 것 같습니다. 수량은 잔고에 맞추고, 차이는 그날의 시세로 사고판 것으로 보았습니다.`);
   if (A.more.length) warn(`가진 것보다 더 판 종목 ${A.more.length}개`, `${A.more.slice(0, 8).map(k => `${esc(k.name)}: ${fmtQty(k.more, k.market)} 모자람`).join('<br>')}${A.more.length > 8 ? `<br>외 ${A.more.length - 8}개` : ''}<br>모자란 만큼 작년 말에 가지고 있던 것으로 보았습니다. 빠진 매수 거래나 다른 계좌에서 옮겨 온 주식이 있는지 봐 주세요.`);
-  for (const h of F.holes) warn(`'${esc(acctName(h.g.acct))}' ${shortDate(h.from)} ~ ${shortDate(h.to)} 거래는 어느 파일에도 없습니다`, '그 기간은 앱에 적힌 기록을 씁니다. 그 기간의 거래내역도 더하시면 더 정확합니다.');
+  for (const h of F.holes) warn(`'${esc(acctName(h.g.acct))}' ${lineDay(h.from)} ~ ${lineDay(h.to)} 거래는 어느 파일에도 없습니다`, '그 기간은 앱에 적힌 기록을 씁니다. 그 기간의 거래내역도 더하시면 더 정확합니다.');
   for (const [acct, list] of groupBy(A.thin, t => t.g.acct)) warn(`'${esc(acctName(acct))}' ${list.map(t => +t.month.slice(5) + '월').join(', ')} 거래가 파일에 없습니다`, `앱에는 그달에 ${total(list, t => t.n)}건이 적혀 있습니다. 조회기간에서 빠졌으면 그달의 파일도 더해 주세요.`);
   if (late.length) warn(`'${esc(acctName(late[0].acct))}' 잔고의 기준일이 ${longDay(late[0].base.asof)}입니다`, '1월 1일이나 지금의 잔고가 아니면 그날부터 거꾸로 계산합니다. 날짜가 맞는지 위에서 확인해 주세요.');
   const twice = F.parts.filter(p => p.t.type === 'balance' && isUsed(p)).flatMap(p => p.rows.filter(r => r.unsure));
@@ -2864,7 +2998,7 @@ function anewView() {
   if (F.far.length) warn(`단가가 그날 시세와 크게 다른 거래 ${F.far.length}건`, `${F.far.slice(0, 5).map(({ x, close }) => `${shortDate(x.day)} ${esc(x.name || x.ticker)}(${esc(x.ticker)}) ${fmtPx(x.price, x.market)}, 그날 종가 ${fmtPx(close, x.market)}`).join('<br>')}<br>종목이나 칸을 잘못 읽었을 수 있습니다. 그 뒤에 주식이 분할된 종목이면 괜찮습니다.`);
   for (const w of res.warns) if (!A.more.some(k => k.key === w.k.key)) warn(`${esc(w.k.name)}: 판 수량이 ${fmtQty(w.need, w.k.market)} 많습니다`, '가지고 있던 것보다 많이 판 것으로 나옵니다. 빠진 매수가 있는지 확인해 주세요.');
   const typed = A.noClose.filter(k => k.qty > 0);
-  if (typed.length) html += fold('close', `작년 말 종가를 적어 주세요 ${typed.length}개`, closeBoxes(typed), true);
+  if (typed.length) html += fold('close', `${[...new Set(typed.map(k => baseText(k.acct)))].join(', ')} 종가를 적어 주세요 ${typed.length}개`, closeBoxes(typed), true);
 
   html += straysView();
 
@@ -2876,25 +3010,32 @@ function anewView() {
   if (moved.length) html += fold('moved', `지금 앱과 수량이 달라지는 종목 ${moved.length}개`, '<div class="check-help">증권사 앱의 잔고와 같은지 봐 주세요. 다르면 눌러서 실제 수량을 적으실 수 있습니다.</div>' + moved.map(p => stockRow(p, [], told)).join(''), true);
   if (same.length) html += fold('same', `수량이 그대로인 종목 ${same.length}개`, same.map(p => stockRow(p, [], told)).join(''));
   const first = [...A.mine.values()].filter(k => k.qty > 0).sort(byValue);
-  if (first.length) html += fold('first', `${y}년 1월 1일에 가지고 있던 종목 ${first.length}개`, `<div class="check-help">${A.groups.some(g => g.from !== 'start') ? '1월 1일 잔고 파일이 없는 계좌는 지금 수량에서 올해 거래를 거꾸로 빼서 구한 것입니다.' : '작년 말 종가로 계산한 평가금액입니다.'}</div>` + first.map(k => `<div class="bk-line"><span>${esc(k.name)}${A.accts.length > 1 ? `<br>${esc(acctName(k.acct))}` : ''}</span><span>${fmtQty(k.qty, k.market)} × ${k.p0 ? fmtPx(k.p0.close, k.market) : '종가 모름'}<br>${cash(k.v0)}</span></div>`).join(''));
-  const byDay = (a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0, line = ({ t, day }) => `<div class="bk-line"><span>${shortDate(day)} ${esc(t.name || t.ticker)}</span><span>${t.type === 'adjust' ? `수량 맞춤 ${fmtQty(t.qty, t.market)}` : `${side(t.type)} ${at(t, t.market)}`}</span></div>`, rows = l => [...l].sort(byDay).slice(0, 300).map(line).join('') + (l.length > 300 ? sub(`… 나머지 ${l.length - 300}건`) : '');
+  const own = A.accts.some(a => a.from), older = A.groups.some(g => g.y0 < A.y0);   // 기준일을 정한 계좌가 있는지, 지난해의 거래부터 담는 계좌가 있는지
+  if (first.length) html += fold('first', `${own ? '시작할 때' : `${y}년 1월 1일에`} 가지고 있던 종목 ${first.length}개`, `<div class="check-help">${A.groups.some(g => g.from !== 'start') ? '1월 1일 잔고 파일이 없는 계좌는 지금 수량에서 올해 거래를 거꾸로 빼서 구한 것입니다.' : `${own ? '기준일 전날의' : '작년 말'} 종가로 계산한 평가금액입니다.`}</div>` + first.map(k => `<div class="bk-line"><span>${esc(k.name)}${A.accts.length > 1 ? `<br>${esc(acctName(k.acct))}` : ''}${own ? ` ${baseText(k.acct)}` : ''}</span><span>${fmtQty(k.qty, k.market)} × ${k.p0 ? fmtPx(k.p0.close, k.market) : '종가 모름'}<br>${cash(k.v0)}</span></div>`).join(''));
+  const byDay = (a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0, line = ({ t, day }) => `<div class="bk-line"><span>${lineDay(day)} ${esc(t.name || t.ticker)}</span><span>${t.type === 'adjust' ? `수량 맞춤 ${fmtQty(t.qty, t.market)}` : `${side(t.type)} ${at(t, t.market)}`}</span></div>`, rows = l => [...l].sort(byDay).slice(0, 300).map(line).join('') + (l.length > 300 ? sub(`… 나머지 ${l.length - 300}건`) : '');
   if (A.kept.length) html += fold('kept', `파일이 담지 않은 날의 앱 기록 ${A.kept.length}건은 남깁니다`, rows(A.kept));
-  if (A.dropped.length) html += fold('dropped', `지우는 앱 기록 ${A.dropped.length}건`, `<div class="check-help">${y}년에 앱에 적어 두신 기록입니다. 파일의 거래로 바뀝니다. ${y - 1}년까지의 기록은 일지에 남기고 수량에는 세지 않습니다.</div>` + rows(A.dropped));
+  if (A.dropped.length) html += fold('dropped', `지우는 앱 기록 ${A.dropped.length}건`, `<div class="check-help">${older ? '' : `${y}년에 `}앱에 적어 두신 기록입니다. 파일의 거래로 바뀝니다. ${older ? '그 앞의' : `${y - 1}년까지의`} 기록은 일지에 남기고 수량에는 세지 않습니다.</div>` + rows(A.dropped));
   if (A.memos.length) warn(`옮길 곳이 없어 지워지는 메모 ${A.memos.length}개`, A.memos.slice(0, 10).map(e => `${shortDate(e.date)} ${esc(e.desc.slice(0, 80))}`).join('<br>'));
   return html;
 }
 
 // ③ 새로 만들기
 async function putAnew() {
-  const { res, divs, hist, mixed } = F, A = res.anew, y = A.year, names = A.accts.map(a => `'${acctName(a.acct)}'`).join(', ');
-  if (!await confirmFresh(`${names} 계좌의 ${y}년을 파일로 새로 만듭니다.\n\n지금 앱에 적힌 ${y}년 기록 ${A.dropped.length}건은 파일의 거래로 바뀝니다. 다른 계좌와 ${y - 1}년까지의 기록은 그대로 둡니다.\n누른 뒤에도 바로 되돌릴 수 있습니다.`)) return;
+  const { res, divs, hist, mixed } = F, A = res.anew, y = A.year, names = A.accts.map(a => `'${acctName(a.acct)}'`).join(', '), own = A.accts.filter(a => a.from).map(a => `'${acctName(a.acct)}' 계좌는 ${korDay(a.from)}부터 셉니다`), older = A.groups.some(g => g.y0 < A.y0);
+  if (!await confirmFresh(`${names} 계좌의 ${y}년을 파일로 새로 만듭니다.\n${own.map(t => t + '.\n').join('')}\n지금 앱에 적힌 ${older ? '이 계좌의' : `${y}년`} 기록 ${A.dropped.length}건은 파일의 거래로 바뀝니다. 다른 계좌${older ? '의' : `와 ${y - 1}년까지의`} 기록은 그대로 둡니다.\n누른 뒤에도 바로 되돌릴 수 있습니다.`)) return;
   if (!await keepUndo(`${y}년 새로 만들기`, true, { adds: true })) return;
   const before = yearNow().rows, div0 = divNow(), was = total([...before.values()], r => r.gain), gains = A.accts.map(gainOf), now = total(gains, g => g.gain) + total([...rowsLeft().values()].filter(r => !A.accts.some(a => a.acct === r.name)), r => r.gain), moved = res.plan.positions.filter(qtyMoved).length;
   const ok = saveTogether(() => {
     withYears(() => {
       applyPlan(res.plan);
       if (mixed) mixed.save();
-      for (const a of A.accts) { const ya = yearAcct(a.acct, a.us); Object.assign(ya, a.set); delete ya.flowSet; }
+      for (const a of A.accts) {
+        const ya = yearAcct(a.acct, a.us);
+        Object.assign(ya, a.set);
+        delete ya.flowSet;
+        if (canFrom()) dropFrom(ya);
+        if (a.from) Object.assign(ya, { from: a.from, fromPx: a.px }); else if (F.ans.from.has(a.acct)) ya.from = '';   // '' = 1월 1일로 정해 둠
+      }
       saveYear();
       if (divs.changed || divs.quiet) changeDivs(() => splitDivs(divs.list));
     });
@@ -2912,12 +3053,12 @@ async function putAnew() {
   keepMemo();
   render();
   sealUndo();
-  const n = total(A.groups, g => total(g.parts, p => p.events.filter(x => isTrade(x) && x.day > A.y0).length));
+  const n = total(A.groups, g => total(g.parts, p => p.events.filter(x => isTrade(x) && x.day > g.y0).length));
   // 처음에는 확인 화면의 금액으로, 새 종목의 시세와 배당까지 받은 뒤에는 앱에 보이는 금액으로 적는다
   const note = takeYearNote(), lines = live => {
     const rows = live && pf.every(s => px[s.id]) ? yearNow().rows : null, sum = rows ? total([...rows.values()], r => r.gain) : now, div = divNow(), one = ({ a, gain }) => { const o = before.get(a.acct), r = rows && rows.get(a.acct); return `${acctName(a.acct)}: ${o ? `${won(Math.round(o.gain))} → ` : ''}${won(Math.round(r ? r.gain : gain))}`; };
     return [`${y}년을 파일로 새로 만들었습니다`, `${y}년 손익 ${before.size ? `${won(Math.round(was))} → ` : ''}${won(Math.round(sum))}`, ...(A.accts.length > 1 || before.size > 1 ? gains.map(one) : []),
-      live && div !== div0 && `그 가운데 배당금 ${cash(div0)} → ${cash(div)}`, `거래 ${n}건을 넣었습니다${moved ? `. 수량이 달라진 종목은 ${moved}개입니다` : ''}`, mixed && mixedNote(mixed), '금년 손익 그래프도 1월 1일부터 그날그날의 종가로 다시 그렸습니다',
+      live && div !== div0 && `그 가운데 배당금 ${cash(div0)} → ${cash(div)}`, `거래 ${n}건을 넣었습니다${moved ? `. 수량이 달라진 종목은 ${moved}개입니다` : ''}`, mixed && mixedNote(mixed), ...own, '금년 손익 그래프도 1월 1일부터 그날그날의 종가로 다시 그렸습니다',
       settleDue() === y && `이제 첫 화면의 '📅 ${y}년 연말 정산'을 누르시면 ${y}년이 확정됩니다`, ...note];
   };
   const mine = F = { ...fresh(), step: 'done', prev: F, done: lines() }, again = () => { if (F === mine && F.step === 'done') { F.done = lines(true); draw(); } };
@@ -2940,7 +3081,7 @@ const ROLE_KO = [['', '(상관없음)'], ['date', '거래한 날'], ['sday', '�
   ['bq', '매수 수량'], ['bp', '매수 단가'], ['ba', '매수 금액'], ['sq', '매도 수량'], ['sp', '매도 단가'], ['sa', '매도 금액'], ['avg', '매입 단가'], ['cost', '매입 금액'], ['now', '현재가'], ['value', '평가 금액']];
 let F = null, turn = 0;
 const fresh = anew => ({ step: 'pick', anew: !!anew, year: 0, years: [], pick: 0, shut: '', say: '', err: '', note: '', tables: [], bad: [], locked: [], keys: [], opened: 0, parts: [], set: new Map(), forms: { ...memo().forms }, tried: new Set(), names: new Map(), asked: new Set(), skip: new Set(), unknown: [], hist: null, cal: null, today: localDay(), res: null, far: [], edges: [], holes: [], clash: [], mixed: null, stamp: '', edit: '', more: new Set(),
-  ans: { now: new Map(), avg: new Map(), keep: new Set(), move: new Set(), real: new Map(), hand: new Set(), div: new Map(), close: new Map(), quiet: new Set(), held: new Map() } });   // close = 적어 준 작년 말 종가, quiet = 올해 거래가 없었다고 답한 계좌, held = 파일에 없는 종목을 작년 말에도 가지고 있었는지
+  ans: { now: new Map(), avg: new Map(), keep: new Set(), move: new Set(), real: new Map(), hand: new Set(), div: new Map(), close: new Map(), quiet: new Set(), held: new Map(), zero: new Map(), from: new Map() } });   // close = 적어 준 작년 말 종가, quiet = 올해 거래가 없었다고 답한 계좌, held = 파일에 없는 종목을 작년 말에도 가지고 있었는지, zero = 첫 거래 앞에는 주식이 없던 계좌인지, from = 고른 기준일
 const draw = () => { if (journalView === 'files' && document.getElementById('journal-modal').classList.contains('open')) renderJournalContent(); };
 
 // ① 파일 읽기
@@ -3000,9 +3141,14 @@ async function match(me) {
     if (gone()) return;
     for (const [id, s] of found) F.names.set(id, s);
     sort();
-    const y0 = F.anew ? yearEnd(yearFor(F.parts.flatMap(p => p.recs).filter(isTrade).map(x => x.day)).year - 1) : '', used = x => !y0 || !x || x > addDay(y0, -20);
+    const jan = F.anew ? yearFor(F.parts.flatMap(p => p.recs).filter(isTrade).map(x => x.day)).year : 0;
+    // 1월 1일보다 먼저 세기 시작할 수 있는 계좌가 있으면 그날부터의 종가가 있어야 한다: 고른 날, 앱에 정해 둔 기준일, 지난해 10월 뒤의 첫 거래일
+    const early = jan ? [...F.ans.from.values(), ...yearAccounts.map(a => a.from || ''), ...F.parts.map(p => p.recs.map(r => r.day || '').filter(Boolean).sort()[0] || '').filter(d => d >= lastFall(jan))].filter(d => d && d <= yearEnd(jan - 1)).sort()[0] : '';
+    const y0 = F.reach = early ? addDay(early, -1) : jan ? yearEnd(jan - 1) : '', recent = x => !y0 || !x || x > addDay(y0, -20), id = r => r.ticker + ':' + r.market;
+    // 그보다 전에 사서 아직 가지고 있는 종목도 시작하는 날의 종가가 필요하다
+    const lasting = new Set([...groupBy(F.parts.flatMap(p => p.recs.filter(r => r.ticker && !recent(r.day) && signOf(r))), id)].filter(([, l]) => Math.abs(total(l, flowOf)) > QTY_EPS).map(x => x[0])), used = r => recent(r.day) || lasting.has(id(r));
     const days = F.parts.flatMap(p => [p.from, ...p.recs.map(x => x.day)]).filter(Boolean).sort(), kinds = new Set(F.parts.map(p => p.cls)), items = new Map(), first = y0 ? [days[0], addDay(y0, -21)].filter(Boolean).sort()[0] : days[0] || F.today;
-    for (const s of [...F.parts.flatMap(p => p.recs.filter(x => used(x.day))), ...pf, ...journalLog.filter(e => used(e.date)).flatMap(e => e.trades || [])]) {
+    for (const s of [...F.parts.flatMap(p => p.recs.filter(used)), ...pf, ...journalLog.filter(e => recent(e.date)).flatMap(e => e.trades || [])]) {
       if (s.ticker && ['KR', 'US'].includes(s.market) && (y0 || kinds.has(clsOf(s))) && !nameOnly(s)) { const t = canonTicker(s.ticker, s.market); items.set(t + ':' + s.market, { ticker: t, market: s.market }); }
       else if (y0 && s.ticker && ['GOLD', 'SILVER', 'MANUAL'].includes(s.market)) items.set(s.market + ':' + (s.name || s.ticker), { ticker: s.ticker, market: s.market, name: s.name });
     }
@@ -3019,7 +3165,8 @@ async function match(me) {
   if (!F.err) plan();
   draw();
   const m = document.querySelector('#journal-modal .modal');
-  if (m) m.scrollTop = 0;
+  if (m) m.scrollTop = F.top || 0;   // top = 기준일을 고른 자리
+  F.top = 0;
 }
 // 표 → 계좌·시장별 조각
 const last3 = no => no.replace(/\D/g, '').slice(-3);
@@ -3142,9 +3289,10 @@ function count() {
 const farOff = () => F.res.groups.flatMap(g => g.events.filter(isTrade).map(x => ({ x, close: closeAt(F.hist, x, x.day) })).filter(({ x, close }) => close > 0 && Math.abs(Math.log(x.price / close)) > (x.market === 'US' ? 0.42 : 0.32)));
 // 파일에 적힌 실제 수수료·세금: 파일이 담은 해마다 이 파일들의 계좌 합계 → [{ year, fee, tax }]
 function costsOf() {
-  const accts = F.res.groups.filter(g => g.events.length).map(g => g.acct), days = F.res.groups.flatMap(g => g.events.map(x => x.day)), starts = bookStarts();
-  return [...new Set(days.filter(d => startOf(d, starts) !== '9999').map(d => (bookOf(d) || { year: openYear() }).year))].sort().map(year => {
-    const paid = paidCosts(yearEnd(year - 1), year === openYear() ? '9999' : yearEnd(year), F.res.plan.log), sum = k => total([...new Set(accts)], a => (paid.get(a) || {})[k] || 0);
+  const groups = F.res.groups.filter(g => g.events.length), accts = groups.map(g => g.acct), settled = day => yearHistory.find(Y => day <= yearEnd(Y.year));
+  const yearOn = (day, acct) => { const Y = settled(day); return day > (Y ? appStart(acct, Y) : sinceOf(acct)) ? Y ? Y.year : F.anew ? F.year : openYear() : 0; };
+  return [...new Set(groups.flatMap(g => g.events.map(x => yearOn(x.day, g.acct))))].filter(Boolean).sort().map(year => {
+    const Y = yearHistory.find(y => y.year === year), paid = paidCosts(canFrom() ? acct => Y ? startIn(acct, Y) : sinceOf(acct) : yearEnd(year - 1), Y ? yearEnd(year) : '9999', F.res.plan.log), sum = k => total([...new Set(accts)], a => (paid.get(a) || {})[k] || 0);
     return { year, fee: Math.round(sum('fee')), tax: Math.round(sum('tax')) };
   }).filter(c => c.fee || c.tax);
 }
@@ -3189,6 +3337,14 @@ async function put() {
   if (blank.length && !await confirmFresh(`평단을 적지 않은 종목이 ${blank.length}개 있습니다.\n${names(blank)}\n\n그때 시세로 계산하므로 실현손익이 증권사와 다르게 나옵니다. 이대로 넣을까요?`)) return;
   const todo = [...openAsks().map(a => `· ${stockLabel(a.k)}: ${fmtQty(a.now, a.k.market)}${!sameQty(a) ? ` → ${fmtQty(a.value, a.k.market)}` : ` 그대로 (${a.must ? '파일에는 산 기록이 없음' : `다른 계산으로는 ${others(a).map(o => fmtQty(o.qty, a.k.market)).join(' 또는 ')}`})`}`), ...openReal().map(r => `· ${r.acct || '미지정'} ${yearWord(r)} 실현 수익금: ${won(r.was)} → ${won(r.to)}`)];
   if (todo.length && !await confirmFresh(`아직 고르지 않은 것이 ${todo.length}개 있습니다.\n\n${todo.slice(0, 12).join('\n')}${todo.length > 12 ? `\n… 외 ${todo.length - 12}개` : ''}\n\n이대로 넣을까요?`)) return;
+  // 기준일을 따로 정한 계좌의 기준일 앞 거래가 있으면, 시작 금액을 그날의 종가로 고칠 수 있게 받아 둔다
+  if (canFrom() && typeof knowStarts === 'function') {
+    const mark = () => JSON.stringify([storeRaw.pf_kis, storeRaw.pf_journal, storeRaw.pf_dividends, yearAccounts.map(({ fromPx, yearEndEval, yearEndPnl, ...a }) => a)]), was = mark();
+    await knowStarts(F.res.plan);
+    if (!F) return;
+    if (mark() !== was) { plan(); F.note = '그 사이 앱의 기록이 바뀌어 다시 계산했습니다. 바뀐 내용을 보고 다시 눌러 주세요'; draw(); return; }
+    F.stamp = dataStamp();
+  }
   if (!await keepUndo('증권사 파일 넣기', false, { adds: true })) return;
   const { res, divs, costs, mixed } = F, moved = movedNow(), count = how => res.changes.filter(c => c.how === how).length, cut = res.gone.filter(g => !g.keep).length, fixed = count('date') + count('fix');
   const ok = saveTogether(() => {
@@ -3228,6 +3384,9 @@ const yearWord = r => r.settled ? `${r.year}년` : '금년', won = v => (v ? fmt
 
 // ④ 그리기
 const on = (name, id = '', more = '') => `onclick="broker.act('${name}',this)" data-id="${esc(id)}"${more !== '' ? ` data-more="${esc(more)}"` : ''}`;
+// 날짜 칸. 글자로 치면 한 글자마다 바뀐 것으로 온다 → Enter를 누르거나 칸을 떠날 때 받는다 (달력에서 고르면 바로)
+const dateBox = (name, value, id, more = '') => `<input type="date" class="bk-date" value="${esc(value)}" data-id="${esc(id)}" ${more} onkeydown="this.typed=event.key!=='Enter';if(!this.typed)broker.day('${name}',this)" onchange="if(!this.typed)broker.day('${name}',this)" onblur="if(this.typed)broker.day('${name}',this)">`;
+function day(name, el) { el.typed = false; if (el.value !== el.defaultValue) act(name, el); }
 const btn = (label, name, id, more, main) => `<button${main ? ' class="main"' : ''} ${on(name, id, more)}>${esc(label)}</button>`;
 const card = (body, btns, cls = '') => `<div class="check-item${cls && ' ' + cls}">${body}${btns ? `<div class="check-btns">${btns}</div>` : ''}</div>`;
 const sub = (t, css = '') => `<div class="yr-sub"${css && ` style="${css}"`}>${t}</div>`;
@@ -3255,7 +3414,7 @@ const pending = el => [...el.querySelectorAll('[data-keep]')].filter(x => x.opti
 const pickView = () => { const y = anewYear(); return noticeHtml() + `<div class="check-help" style="font-size:13px;color:var(--text2)">증권사에서 받은 엑셀·CSV·PDF 파일을 읽습니다. 비밀번호가 걸린 PDF도 됩니다. 여러 계좌의 파일을 한꺼번에 골라도 되고, 무엇이 바뀌는지 먼저 보여 드린 뒤 확인을 누르셔야 들어갑니다.</div>
   <div class="check-item bk-way"><b>${y}년을 파일로 새로 만들기</b>${sub(`앱에 적힌 ${y}년 기록은 무시하고, 고르신 파일만으로 ${y}년 손익을 처음부터 다시 계산합니다.`)}
     <ol><li><b>${y}년 1월 1일 잔고</b> (${y - 1}년 12월 말 잔고도 됩니다)</li><li><b>1월 1일부터 지금까지의 거래내역</b></li></ol>
-    ${sub('두 가지를 한꺼번에 골라 주세요. 1월 1일 잔고를 받을 수 없으면 지금 잔고도 됩니다. 파일이 없는 계좌는 그대로 둡니다.')}${picker('파일 고르기', 'q-save', '', 'anew')}</div>
+    ${sub(`두 가지를 한꺼번에 골라 주세요. 1월 1일 잔고를 받을 수 없으면 지금 잔고도 됩니다. 파일이 없는 계좌는 그대로 둡니다.<br><b>올해 거래를 시작한 계좌</b>는 거래내역만 있으면 됩니다. ${y - 1}년 말에 시작한 계좌는 시작한 날부터의 거래내역을 고르시면 그날부터 ${y}년 손익에 넣습니다.`)}${picker('파일 고르기', 'q-save', '', 'anew')}</div>
   <div class="check-item bk-way"><b>지금 기록에 더하기</b>${sub('앱의 기록과 맞춰 보고, 빠진 거래를 넣고 틀린 것을 고칩니다. 한 달에 한 번처럼 이어서 넣을 때 쓰세요. <b>지금 잔고</b> 파일도 함께 고르면 수량까지 맞춰 봅니다.')}${picker('파일 고르기', 'q-save', '', 'add')}</div>
   <div class="check-help" style="margin-top:14px">앱의 기록은 이 기기에만 있으니, PC에서 받은 파일은 이 기기로 옮긴 뒤 골라 주세요.</div>
   <div class="check-help">파일은 이 기기 안에서만 읽고 서버에 올리지 않습니다. 처음 보는 양식이면 칸 제목과 예시 몇 줄(날짜·종목·수량·금액)만 AI에 보내 칸의 뜻을 묻습니다. 계좌번호와 이름은 가립니다.</div>
@@ -3286,7 +3445,7 @@ function partCard(p) {
   const mine = setOf(p), T = p.recs.filter(isTrade), n = f => p.recs.filter(f).length, moves = n(isMove), divs = n(isDiv), no = last3(p.no);
   let html = `<div><b>${partTitle(p)}</b>${no ? ` <span class="yr-sub">계좌 끝자리 ${esc(no)}</span>` : ''}</div>`;
   if (p.cls === 'X') return html + sub('앱은 한국과 미국 주식만 다루므로 넣지 않습니다');
-  html += p.t.type === 'balance' ? sub(`${p.recs.length}종목 · 기준일 <input type="date" class="bk-date" value="${p.vague ? '' : esc(p.asof)}" data-id="${esc(p.id)}" onchange="broker.act('asof',this)">${p.known || F.anew ? '' : ' (파일에 없어 받은 날로 봤습니다)'}`) + whenPick(p)
+  html += p.t.type === 'balance' ? sub(`${p.recs.length}종목 · 기준일 ${dateBox('asof', p.vague ? '' : p.asof, p.id)}${p.known || F.anew ? '' : ' (파일에 없어 받은 날로 봤습니다)'}`) + whenPick(p)
     : sub(`${[T.length && `매수 ${T.filter(x => x.kind === 'buy').length}건 · 매도 ${T.filter(x => x.kind === 'sell').length}건`, moves && `입고·분할 ${moves}건`, divs && `배당 ${divs}건`].filter(Boolean).join(' · ')}${p.range ? ` · ${p.lag ? '거래일 ' : ''}${longDay(p.range[0])} ~ ${longDay(p.range[1])}` : ''}`);
   if (p.won) html += sub(p.t.type === 'balance' ? '평단이 원화로 적혀 있어 수량만 맞춥니다' : '단가가 원화로 적혀 있어 그날의 환율로 나눠 달러로 바꿨습니다. 실제 체결가와 조금 다를 수 있습니다', 'margin-top:6px;color:var(--gold)');
   const accts = [...(mine.acct ? [] : [['', '계좌를 골라 주세요']]), ...[...new Set([...acctList(), ...[...F.set.values()].map(s => s.acct)])].filter(a => a && a !== LEFT_OUT && a !== BARE).map(a => [a, a]), ...(hasBare() ? [[BARE, acctName(BARE)]] : []), ['+', '새 계좌 만들기…'], [LEFT_OUT, '이 부분은 넣지 않기']];
@@ -3345,9 +3504,9 @@ function stockRow(p, asks, told) {
 }
 
 // 파일의 첫 거래보다 먼저 산 주식의 평단을 적는 칸들
-const avgBoxes = (list, soft) => `<div class="check-help">${soft ? `작년에 산 주식이라 파일만으로는 산 가격을 알 수 없습니다. <b>비워 두셔도 ${F.year}년 손익은 맞습니다.</b> 적으시면 판 종목의 실현손익까지 증권사와 같아집니다. 증권사 앱의 평단이나, 다 판 종목은 실현손익 화면의 매입단가를 적으시면 됩니다.` : '파일의 첫 거래보다 먼저 산 주식이라 산 가격을 모릅니다. 증권사 앱의 평단을 적어 주세요. 이미 다 판 종목은 실현손익 화면의 매입단가입니다. 비워 두면 그때 시세로 계산해, 실현손익이 증권사와 다르게 나옵니다.'}</div>` + list.map(a => {
+const avgBoxes = (list, soft) => `<div class="check-help">${soft ? `시작하기 전에 산 주식이라 파일만으로는 산 가격을 알 수 없습니다. <b>비워 두셔도 ${F.year}년 손익은 맞습니다.</b> 적으시면 판 종목의 실현손익까지 증권사와 같아집니다. 증권사 앱의 평단이나, 다 판 종목은 실현손익 화면의 매입단가를 적으시면 됩니다.` : '파일의 첫 거래보다 먼저 산 주식이라 산 가격을 모릅니다. 증권사 앱의 평단을 적어 주세요. 이미 다 판 종목은 실현손익 화면의 매입단가입니다. 비워 두면 그때 시세로 계산해, 실현손익이 증권사와 다르게 나옵니다.'}</div>` + list.map(a => {
   const mine = F.ans.avg.get(a.k.key);
-  return `<div class="bk-avg"><span>${who(a.k)}<br><small>${soft ? '작년 말' : `${shortDate(a.day)} 전부터`} ${fmtQty(a.qty, a.k.market)}</small></span><input class="q-box" type="text" inputmode="decimal" data-comma aria-label="${esc(stockLabel(a.k))} 평단" oninput="broker.act('typing',this)" data-id="${esc(a.k.key)}" value="${mine ? fmtNum(mine.avg) : ''}" placeholder="${soft ? '종가' : '시세'} ${esc(fmtPx(a.ref || a.value, a.k.market))}"></div>`;
+  return `<div class="bk-avg"><span>${who(a.k)}<br><small>${soft ? addDay(a.day, -1) === F.res.anew.y0 ? '작년 말' : korDay(addDay(a.day, -1)) : `${shortDate(a.day)} 전부터`} ${fmtQty(a.qty, a.k.market)}</small></span><input class="q-box" type="text" inputmode="decimal" data-comma aria-label="${esc(stockLabel(a.k))} 평단" oninput="broker.act('typing',this)" data-id="${esc(a.k.key)}" value="${mine ? fmtNum(mine.avg) : ''}" placeholder="${soft ? '종가' : '시세'} ${esc(fmtPx(a.ref || a.value, a.k.market))}"></div>`;
 }).join('') + `<div class="check-btns">${btn('적은 평단으로 다시 계산', 'avg')}</div>`;
 
 function checkView() {
@@ -3486,6 +3645,16 @@ async function act(name, el) {
   if (name === 'when') { setOf(part()).asof = more; return again(); }
   if (name === 'quiet') { F.ans.quiet.add(id); return again(); }
   if (name === 'held') { F.ans.held.set(id, el.checked); return again(); }
+  if (name === 'zero') { for (const i of id.split('\n')) F.ans.zero.set(i, more === '+'); return again(); }
+  if (name === 'since' || name === 'sinceDay') {
+    const day = name === 'since' ? more : el.value, { min, max } = F.res.anew;
+    if (name === 'sinceDay' && !(day >= min && day <= max)) { alert(`${longDay(min)}부터 ${longDay(max)} 사이의 날을 골라 주세요.`); draw(); return; }
+    F.ans.from.set(id, day === `${F.year}-01-01` ? '' : day);
+    if (!day || addDay(day, -1) >= F.reach) return again();
+    F.top = document.querySelector('#journal-modal .modal').scrollTop;   // 더 앞날의 종가를 받아야 한다
+    F.note = '';
+    return match(++turn);
+  }
   if (name === 'reopen') { savingEntry = true; try { await undoYear(true); } finally { savingEntry = false; } F.note = ''; return match(++turn); }
   if (name === 'unlock') { const key = el.closest('.check-item').querySelector('.bk-key').value; if (key.trim()) await take(F.locked.map(x => x.f), key); return; }
   if (name === 'unlocked') { F.locked = []; if (F.tables.length || F.bad.length) return match(++turn); F = { ...fresh(), forms: F.forms, tried: F.tried }; draw(); return; }
@@ -3533,8 +3702,10 @@ async function act(name, el) {
 function takeEdit(sure) {
   const q = F.edit && document.querySelector('#journal-content [data-qty]'), box = q && q.closest('.q-grid');
   if (!box || !(sure || pending(box).length)) return true;
+  const avg = commaVal(box.querySelector('[data-avg]'));
   if (!q.value.trim() || !(commaVal(q) >= 0)) { alert('수량을 숫자로 적어 주세요.'); return false; }
-  F.ans.now.set(F.edit, { qty: cleanQty(commaVal(q)), avg: commaVal(box.querySelector('[data-avg]')) });
+  if (avg < 0) { alert('평단을 0보다 큰 숫자로 적어 주세요. 모르면 비워 두어도 됩니다.'); return false; }
+  F.ans.now.set(F.edit, { qty: cleanQty(commaVal(q)), avg });
   F.edit = '';
   F.due = true;
   return true;
@@ -3598,6 +3769,7 @@ const VIEW = {
     turn++; F = fresh(); journalView = 'files'; journalNotice = null; renderJournalContent();
   },
   closed() { turn++; F = null; },
+  day,
   state: () => F,
 };
 return { readBook, understand, doubts, captionOf, signature, calendar, pickLag, pickLags, lagKey, dateEvents, planFiles, planAnew, redraw, partsOf, groupBy, clsOf, LAG_NAME, appNames, stockFor, question, learn, veil, askTable, findStocks, planDivs, ...VIEW };
