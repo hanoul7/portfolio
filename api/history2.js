@@ -1,6 +1,8 @@
 // /api/history2 — 일별 종가 이력 (연말 정산 종가·스냅샷 백필·연간 곡선용)과 배당 이력
 // GET /api/history2?symbols=005930:KR,AAPL:US,USDKRW:FX&days=400[&fresh=1]
-// 응답: { histories: { key: { closes: {"YYYY-MM-DD": close} } | {error} } }
+// 응답: { histories: { key: { closes: {"YYYY-MM-DD": close}, splits? } | {error} } }
+//   splits = 그동안의 분할·무상증자 { "YYYY-MM-DD": 1주가 몇 주가 되었는지 (10:1 분할 = 10, 1:10 병합 = 0.1) }. 야후에서 받지 못하면 없다.
+//   closes는 그 뒤의 분할에 맞추어 고친 가격이다. 그날 실제 가격 = close × (그날 뒤의 비율을 모두 곱한 값)
 // GET /api/history2?div=1&symbols=005930:KR,AAPL:US → 최근 2년의 주당 배당금 (야후). date = 배당락일(현지), pay = 현지 지급일(미국만, 나스닥에서 받았을 때)
 // 응답: { dividends: { key: { list: [{ date, amount, pay? }], etf? } | {error} } } — 배당이 없는 종목은 빈 목록
 // GET /api/history2?notice=005930&from=2025-10-01 → 국내 회사의 배당 공시 { list: [{ record: 기준일, amount: 1주당 배당금, pay | by }] }
@@ -41,12 +43,24 @@ async function naverHistory(code, days) {
   return { closes };
 }
 
+// 분할하는 날에는 지난 종가가 아직 고쳐지지 않은 채로 올 때가 있다: 분할 전후의 가격이 그 비율만큼 벌어져 있으면 앞의 종가를 고친다
+export function evenCloses(closes, splits) {
+  const days = Object.keys(closes).sort();
+  for (const [day, r] of Object.entries(splits)) {
+    const next = days.find(d => d >= day), prev = days.filter(d => d < day).pop();
+    if (!next || !prev || Math.abs(Math.log(r)) < 0.3) continue;   // 작은 비율은 하루에 오르내린 것과 가릴 수 없다 (야후는 대개 고쳐서 준다)
+    const gap = Math.log(closes[prev] / closes[next]);
+    if (Math.abs(gap - Math.log(r)) < Math.abs(gap)) for (const d of days) if (d < day) closes[d] /= r;
+  }
+  return closes;
+}
+
 async function yahooHistory(symbol, days, hosts = ['query1', 'query2']) {
   const range = days > 365 ? '2y' : '1y';
   let lastErr;
   for (const host of hosts) {
     try {
-      const d = await get(`https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=${range}`, r => r.json());
+      const d = await get(`https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=${range}&events=split`, r => r.json());
       const res = d?.chart?.result?.[0];
       const ts = res?.timestamp, cl = res?.indicators?.quote?.[0]?.close;
       if (!ts || !cl) throw new Error('no data');
@@ -58,7 +72,14 @@ async function yahooHistory(symbol, days, hosts = ['query1', 'query2']) {
         closes[date] = cl[i];   // 같은 날 중복 시 마지막 값
       }
       if (Object.keys(closes).length === 0) throw new Error('empty');
-      return { closes };
+      const splits = {};
+      for (const x of Object.values(res.events?.splits || {})) {
+        const ratio = num(x?.numerator) / num(x?.denominator);
+        if (!(ratio > 0) || !Number.isFinite(ratio) || Math.abs(ratio - 1) < 0.001 || !(x.date > 0)) continue;
+        const day = new Date(x.date * 1000).toLocaleDateString('en-CA', { timeZone: tz });
+        splits[day] = +((splits[day] || 1) * ratio).toFixed(8);
+      }
+      return { closes: evenCloses(closes, splits), splits };
     } catch (e) { lastErr = e; }
   }
   throw lastErr || new Error('yahoo failed');
@@ -215,7 +236,7 @@ export async function krHistory(code, days) {
     const more = await naverRegular(code, lastDay({ closes }));
     for (const day of left) if (near(day, more[day])) closes[day] = more[day];
   }
-  return { closes };
+  return { closes: y ? evenCloses(closes, y.splits) : closes, ...(y && { splits: y.splits }) };
 }
 
 async function getHistory(key, days, fresh) {
