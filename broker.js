@@ -3048,7 +3048,7 @@ async function putAnew() {
     cleanDailyLinks();
     snapshotDailyPnl();
   }, `${y}년을 새로 만들지`);
-  if (!ok) { plan(); F.note = '저장 공간이 부족해 넣지 못했습니다. 앱의 기록은 그대로입니다'; draw(); return; }
+  if (!ok) { plan(); halt('저장 공간이 부족해 넣지 못했습니다. 앱의 기록은 그대로입니다'); return; }
   if (yrKept && yrKept.year === y && yrKept.typed && yrKept.typed.qty) for (const p of res.plan.positions) yrKept.typed.qty.delete(p.key);   // 정산 화면에 직접 적어 둔 연말 수량은 옛 기록에 맞춘 것이다
   keepMemo();
   render();
@@ -3323,10 +3323,17 @@ const blocks = () => [
 ];
 
 // ③ 넣기
+// 넣기를 눌렀는데 넣지 않은 까닭은 맨 위와, 누른 분이 보고 있는 단추 바로 위에 함께 적는다
+function halt(text) {
+  F.note = F.near = text;
+  draw();
+  const el = document.querySelector('#journal-content .bk-near');
+  if (el) el.scrollIntoView({ block: 'center' });
+}
 async function put() {
   pullFromStorage();
-  if (F.today !== localDay()) { await match(++turn); if (F) { F.note = '날짜가 바뀌어 다시 계산했습니다. 바뀐 내용을 보고 다시 눌러 주세요'; draw(); } return; }
-  if (F.stamp !== dataStamp()) { plan(); F.note = '그 사이 앱의 기록이 바뀌어 다시 계산했습니다. 바뀐 내용을 보고 다시 눌러 주세요'; draw(); return; }
+  if (F.today !== localDay()) { await match(++turn); if (F) halt('날짜가 바뀌어 다시 계산했습니다. 바뀐 내용을 보고 다시 눌러 주세요'); return; }
+  if (F.stamp !== dataStamp()) { plan(); halt('그 사이 앱의 기록이 바뀌어 다시 계산했습니다. 바뀐 내용을 보고 다시 눌러 주세요'); return; }
   // 단추를 누르지 않고 적어만 둔 것도 넣는다
   if (!takeEdit()) return;
   if (pending(document.getElementById('journal-content')).some(x => x.options)) { alert("칸의 뜻을 바꾸고 아직 '다시 읽기'를 누르지 않으셨습니다. 누르신 뒤에 넣어 주세요."); return; }
@@ -3342,7 +3349,7 @@ async function put() {
     const mark = () => JSON.stringify([storeRaw.pf_kis, storeRaw.pf_journal, storeRaw.pf_dividends, yearAccounts.map(({ fromPx, yearEndEval, yearEndPnl, ...a }) => a)]), was = mark();
     await knowStarts(F.res.plan);
     if (!F) return;
-    if (mark() !== was) { plan(); F.note = '그 사이 앱의 기록이 바뀌어 다시 계산했습니다. 바뀐 내용을 보고 다시 눌러 주세요'; draw(); return; }
+    if (mark() !== was) { plan(); halt('그 사이 앱의 기록이 바뀌어 다시 계산했습니다. 바뀐 내용을 보고 다시 눌러 주세요'); return; }
     F.stamp = dataStamp();
   }
   if (!await keepUndo('증권사 파일 넣기', false, { adds: true })) return;
@@ -3355,7 +3362,7 @@ async function put() {
     cleanDailyLinks();
     snapshotDailyPnl();
   }, '파일의 거래를 넣지');
-  if (!ok) { plan(); F.note = '저장 공간이 부족해 넣지 못했습니다. 앱의 기록은 그대로입니다'; draw(); return; }
+  if (!ok) { plan(); halt('저장 공간이 부족해 넣지 못했습니다. 앱의 기록은 그대로입니다'); return; }
   keepMemo();
   render();
   sealUndo();
@@ -3523,6 +3530,7 @@ function checkView() {
   if (used.length) html += F.shut ? shutView() : (F.anew ? anewView() : F.res.groups.length ? resultView() : clashView()) + divsView() + costsView();
   if (used.length && F.res && F.res.freed) html += `<div class="check-help" style="margin-top:14px">📌 기준점(${esc(shortDate(journalBaseline.date))} 확정)은 해제됩니다. 잠가 둔 기록까지 파일로 다시 계산하고, 파일에 없는 종목은 지금 수량을 그대로 둡니다.</div>`;
   if (stop.length) html += `<div class="check-help" style="margin-top:16px;color:var(--gold)">${stop.map(s => `· ${esc(s)}`).join('<br>')}</div>`;
+  if (F.near && F.near === F.note) html += `<div class="notice bk-near" style="margin:16px 0 0">${esc(F.near)}</div>`;
   return html + `<button class="q-save" ${on('put')}${stop.length || !used.length || F.shut || (F.anew && !F.res.anew.groups.length) ? ' disabled' : ''}>${F.anew ? `${F.year}년 새로 만들기` : '앱에 넣기'}</button><div class="check-help" style="text-align:center;margin-top:8px">넣은 뒤에도 바로 되돌릴 수 있습니다</div>`;
 }
 // 기록과 함께 지워지는 메모
