@@ -1358,15 +1358,22 @@ function pickLag(p, hist, cal, known) {
     const mid = p.cls === 'GOLD' ? [...gaps].sort((a, b) => a - b)[gaps.length >> 1] || 0 : 0;   // 금은 1g 값을 받을 수 없어, 금 ETF와 같이 움직이는지로 본다
     return score - total(gaps, g => Math.min(Math.abs(g - mid), 0.1) * 100);
   };
-  const rated = list.map((lag, i) => ({ lag, score: rate(lag) - i * 1.5 + (lag === known ? 8 : 0) })).sort((a, b) => b.score - a.score);
-  return { lag: rated[0].lag, list, sure: rated[0].score - rated[1].score > 4 };
+  const rated = list.map((lag, i) => ({ lag, raw: rate(lag), prior: i * 1.5 })).map(r => ({ ...r, score: r.raw - r.prior + (r.lag === known ? 8 : 0) })).sort((a, b) => b.score - a.score);
+  return { lag: rated[0].lag, list, sure: rated[0].score - rated[1].score > 4, rated };
 }
-// 같은 양식이면 날짜 칸의 뜻도 같다. 거래가 몇 건 없어 분명하지 않은 파일은, 전에 확인해 둔 것(known)이나 함께 올린 같은 양식의 파일을 따른다
+// 같은 양식이면 날짜 칸의 뜻도 같다. 석 달씩 나누어 받은 파일은 거래가 몇 건뿐이라 따로 정하면 하루씩 어긋날 수 있다 (겹친 기간의 같은 거래를 두 번 세게 된다)
+// → 한 계좌에 넣은 같은 양식의 파일은 한데 모아 보고 정한다. 그래도 분명하지 않은 파일은, 전에 확인해 둔 것(known)이나 함께 올린 같은 양식의 파일을 따른다
 const lagKey = p => signature(p.t.lay.names) + '|' + p.cls;
 function pickLags(parts, hist, cal, known = {}, mine = () => undefined) {
-  const told = new Map(Object.entries(known)), one = p => pickLag(p, hist, cal[p.cls === 'US' ? 'US' : 'KR'], told.get(lagKey(p))), first = parts.map(p => ({ p, got: one(p), my: mine(p) }));
+  const told = new Map(Object.entries(known)), one = p => pickLag(p, hist, cal[p.cls === 'US' ? 'US' : 'KR'], told.get(lagKey(p))), first = parts.map(p => ({ p, got: one(p), my: mine(p) })), pool = new Map();
+  for (const l of groupBy(first.filter(x => x.got.rated), x => lagKey(x.p) + '|' + homeOf(x.p)).values()) {
+    const rows = lag => l.map(x => x.got.rated.find(r => r.lag === lag)), lags = l[0].got.list.filter(lag => rows(lag).every(Boolean));
+    if (l.length < 2 || lags.length < 2) continue;
+    const sum = lags.map(lag => ({ lag, score: total(rows(lag), r => r.raw) - rows(lag)[0].prior + (told.get(lagKey(l[0].p)) === lag ? 8 : 0) })).sort((a, b) => b.score - a.score), sure = sum[0].score - sum[1].score > 4;
+    for (const x of l) if (sure) x.got = { ...x.got, lag: sum[0].lag, sure }; else pool.set(x.p, sum[0].lag);
+  }
   for (const { p, got, my } of first) if (my !== undefined || got.sure) told.set(lagKey(p), my !== undefined ? my : got.lag);
-  for (const { p, got, my } of first) { const g = got.sure ? got : one(p); Object.assign(p, { lag: my !== undefined ? my : g.lag, lags: g.list, sure: g.sure || my !== undefined }); }
+  for (const { p, got, my } of first) { const g = got.sure ? got : one(p); Object.assign(p, { lag: my !== undefined ? my : !g.sure && pool.has(p) ? pool.get(p) : g.lag, lags: g.list, sure: g.sure || my !== undefined }); }
 }
 // 파일의 줄마다 사고판 날을 정한다. 입고·분할 같은 줄은 처리한 날이 곧 그날이다
 function dateEvents(p, cal, today) {
@@ -1459,11 +1466,11 @@ function mergeEvents(parts) {
   const out = [], taken = new Map(), slot = x => [x.day, x.ticker, x.kind].join('|'), sig = x => cleanQty(x.qty) + '|' + Math.round(x.price * 100);
   [...parts].sort((a, b) => (b.t.leftOk > 0) - (a.t.leftOk > 0) || b.t.timed - a.t.timed || b.events.length - a.events.length).forEach((p, n) => {
     for (const [k, list] of groupBy(p.events, slot)) {
-      const all = taken.get(k) || [], had = all.filter(h => !otherAcct(h.no, p.no)), qty = total(list, x => x.qty), left = new Map(), add = [];
+      const all = taken.get(k) || [], had = all.filter(h => !otherAcct(h.no, noOf(p))), qty = total(list, x => x.qty), left = new Map(), add = [];
       for (const h of had) for (const [s, c] of h.sigs) left.set(s, (left.get(s) || 0) + c);
       if (had.length && Math.abs(total(had, h => h.qty) - qty) < QTY_EPS) continue;
       for (const x of list) { const s = sig(x), c = left.get(s) || 0; if (c) left.set(s, c - 1); else add.push(x); }
-      const next = { no: p.no, qty: 0, sigs: new Map() };
+      const next = { no: noOf(p), qty: 0, sigs: new Map() };
       for (const x of add) { next.qty += x.qty; next.sigs.set(sig(x), (next.sigs.get(sig(x)) || 0) + 1); x.n = n; delete x.appFx; out.push(x); }
       taken.set(k, [...all, next]);
     }
@@ -1568,7 +1575,7 @@ function planOpen(job, freed) {   // freed = 기준점을 풀면서 계산하는
   const balances = job.balances.filter(b => b.acct && b.acct !== LEFT_OUT).map(b => ({ ...b, acct: homeOf(b) }));
   const groups = [...groupBy(job.parts.filter(p => p.acct && p.acct !== LEFT_OUT && p.events.length), p => homeOf(p) + '|' + p.cls)].map(([id, parts]) => {
     // 증권사 계좌 둘을 앱의 한 계좌로 모으면, 한쪽 파일의 잔고수량은 앱의 수량이 아니다
-    if (parts.some(a => parts.some(b => otherAcct(a.no, b.no)))) for (const p of parts) for (const x of p.events) { x.left = null; delete x.hint; }
+    if (!oneBook(parts)) for (const p of parts) for (const x of p.events) { x.left = null; delete x.hint; }
     markLeft(parts);
     const g = { id, acct: homeOf(parts[0]), cls: parts[0].cls, parts: parts.filter(p => !p.auto), events: mergeEvents(parts), ranges: parts.map(p => p.range).filter(Boolean).sort((a, b) => a[0] < b[0] ? -1 : 1) };
     g.events.forEach((x, i) => { x.rank = i; });
@@ -1656,7 +1663,13 @@ function planOpen(job, freed) {   // freed = 기준점을 풀면서 계산하는
     const more = n => total(fit, f => f[n] && !f[0] ? 1 : 0), less = n => total(fit, f => f[0] && !f[n] ? 1 : 0);
     bal.back = bal.lagged !== undefined ? bal.lagged : [1, 2, 3].filter(n => more(n) >= 2 && more(n) >= 4 * less(n)).sort((x, y) => more(y) - less(y) - more(x) + less(x) || x - y)[0] || 0;   // 한 종목만 다르면 그 종목의 기록이 틀린 것일 수 있다. 기준일까지 세어야 맞는 종목이 있으면 그쪽이 맞다
   }
-  for (const k of live) rebuild(k, ctx, k.checks.some(c => c.bal && c.bal.back) ? prepare(k, ctx) : pre.get(k));
+  // 더 나중의 잔고가 따로 있으면 앞선 잔고는 참고만 한다: 며칠 앞까지의 거래만 담은 것으로 보아 맞는 종목은 그 잔고에 맞춰 고치지 않는다
+  const redo = new Set(live.filter(k => k.checks.some(c => c.bal && c.bal.back)));
+  for (const bal of balances) if (balances.some(b => b.acct === bal.acct && b.cls === bal.cls && b.asof > bal.asof)) for (const k of live) {
+    const c = k.checks.find(c => c.bal === bal), x = pre.get(k);
+    if (c && !x.fits(c, bal.back) && [0, 1, 2, 3].some(n => x.fits(c, n))) { k.checks = k.checks.filter(o => o !== c); redo.add(k); }
+  }
+  for (const k of live) rebuild(k, ctx, redo.has(k) ? prepare(k, ctx) : pre.get(k));
 
   // ④ 새 기록을 더하고 제목을 붙인다. 지운 기록에 적어 둔 메모와 제목은 같은 종목이 든 가까운 날의 새 기록으로 옮긴다
   const news = [...made.values()];
@@ -2353,7 +2366,7 @@ function divRows(p) {
   }
   // 통화가 적혀 있지 않은 미국 배당: 모두 100이 넘는 정수면 원화로 적힌 것이다 (달러에는 센트가 있다)
   const vague = rows.filter(r => r.x.cur === 'USD' && !r.x.told), whole = vague.length > 0 && vague.every(r => r.x.net % 1 === 0 && r.x.net >= 100), usd = x => x.cur === 'USD' && !x.won && !p.won && (x.told || !whole);
-  return [...groupBy(rows, r => [r.x.day, idOfDiv(r.x) || r.x.at, usd(r.x)].join('|')).values()].map(l => ({ day: l[0].x.day, id: idOfDiv(l[0].x), x: l[0].x, net: total(l, r => r.net), gross: l.every(r => r.gross) ? total(l, r => r.gross) : 0, sure: l.every(r => r.x.sure), pre: l.every(r => r.x.pre), usd: usd(l[0].x), fx: l[0].x.fx || 0, no: p.no, file: p.file }));
+  return [...groupBy(rows, r => [r.x.day, idOfDiv(r.x) || r.x.at, usd(r.x)].join('|')).values()].map(l => ({ day: l[0].x.day, id: idOfDiv(l[0].x), x: l[0].x, net: total(l, r => r.net), gross: l.every(r => r.gross) ? total(l, r => r.gross) : 0, sure: l.every(r => r.x.sure), pre: l.every(r => r.x.pre), usd: usd(l[0].x), fx: l[0].x.fx || 0, no: noOf(p), file: p.file }));
 }
 // job = { parts: 쓰기로 한 거래 파일 조각들, rate: 날짜 → 환율, today, answers: Map(배당 id → 체크했는지), anew: 계좌 → 올해를 새로 만드는 중인지 (직접 적은 것보다 파일을 따른다), since: 계좌 → 올해 손익이 0에서 시작하는 날 }
 // → { n: 파일의 배당 수, same, add, fix, days: 날짜만 고침, ask: 직접 넣거나 뺀 것과 다름, gone: 파일에 없음, none: 확인을 기다리던 것인데 파일에 없음, old, lost, list: 넣은 뒤의 배당 목록, sums, changed }
@@ -2699,21 +2712,41 @@ function planAnew(job) {
     const near = g.bals.filter(b => isStart(y0, b.asof)).sort((a, b) => daysApart(a.asof, y0) - daysApart(b.asof, y0))[0];
     const at = x => { const s = idOf({ ...x, acct: g.acct }); if (!keys.has(s.key)) keys.set(s.key, { ...s, g, cls: g.cls, name: names.get(s.key) || s.name, steps: [], row: null, cuts: [] }); return keys.get(s.key); };
     const keep = x => { out.kept.push(x); at(x.t).steps.push({ day: x.day, app: true, src: x, kind: x.t.type, qty: x.t.qty, by: byOf(x.t), price: x.t.price, fx: x.t.avgFx || fxOf(x) }); };
+    const rowIn = (b, k) => b.rows.find(r => idOf({ ...r, acct: g.acct }).key === k.key), farPrice = (t, day) => { const now = closeAt(hist, idOf(t), day), was = priceOn(hist, idOf(t), addDay(day, -1)); return now > 0 && [now, was || now].every(c => Math.abs(Math.log(t.price / c)) > 0.1); };   // farPrice = 단가가 그날 시세와 크게 다르다
+    const lead = g.stated ? g.spans[0][0] : (g.events[0] || { day: '9999' }).day, none = (chain, t) => t.type === 'buy' && (hasSnap(t) ? !(snapOf(t).qty > QTY_EPS) : t === chain[0].t);   // lead = 파일이 담은 첫날, none = 앱에 없던 종목을 산 기록인지
+    // 예전부터 가지고 있던 주식을 앱에 '매수'로 적어 둔 것은 그날의 거래가 아니다: 단가가 그날 시세와 크게 다르거나, 시작 잔고의 수량·평단과 같다
+    const isOpening = ({ t, day }) => {
+      if (t.type !== 'buy') return false;
+      const row = near && rowIn(near, idOf(t));
+      return farPrice(t, day) || !!(row && same(row.qty, t.qty) && (!(row.avg > 0) || Math.abs(t.price / row.avg - 1) < 0.03));
+    };
+    // 작년 말 잔고의 날짜까지 며칠 동안 앱에 적은 기록. 결제된 것만 센 잔고이면 그 거래를 더해야 한다 (체결한 것까지 센 잔고이면 아래에서 쓰이지 않는다)
+    // 휴장일(국내 12월 31일)로 적은 것은 그 앞에 열린 장의 거래로 본다. held = 앱에 없던 종목을 산 기록 가운데 예전부터 가지고 있던 주식을 적어 둔 것 (잔고에 이미 들어 있다):
+    // 그 며칠의 기록을 모두 더하면 잔고와 같거나, 처음 산 기록 하나가 잔고와 같거나, 단가가 그날 시세와 크게 다르다. 나머지는 그날의 진짜 거래다
+    const eveOf = chain => {
+      if (!near) return { list: [], held: new Set() };
+      const far = cal.back(near.asof, us && g.parts.some(p => +p.lag === 3) ? 3 : 2), to = near.asof > y0 ? near.asof : y0;
+      const list = chain.filter(({ e, t }) => groupOf(t) === g && t.type !== 'adjust' && !t.noEffect && dayIn(e, t) <= to).map(({ e, t }) => ({ t, day: cal.back(dayIn(e, t), 0) })).filter(({ day }) => day > far && day < lead);
+      const first = list.find(({ t }) => none(chain, t)), row = first && rowIn(near, idOf(first.t)), qty = row ? row.qty : 0, whole = !!first && same(total(list, x => byOf(x.t)), qty);
+      return { list, held: new Set(first ? list.filter(x => whole || (x === first && same(x.t.qty, qty)) || (x.t.type === 'buy' && farPrice(x.t, x.day))) : []) };
+    };
     const filed = x => at(x).steps.push({ day: x.day, kind: isMove(x) ? 'move' : x.kind, corp: x.kind === 'corp', out: x.kind === 'out', qty: x.qty, by: flowOf(x), price: x.price || 0, fx: fxOf(x) });
     g.events.forEach(filed);
-    for (const [key, chain] of old) for (const { e, t } of chain) {
-      const day = dayIn(e, t);
+    for (const [key, chain] of old) { const eve = eveOf(chain); for (const { e, t } of chain) {
+      const day = dayIn(e, t), x = eve.list.find(x => x.t === t);
       if (groupOf(t) !== g) continue;
-      // 잔고의 날짜 바로 앞 며칠은 파일이 담지 않았고 앱에만 적혀 있을 수 있다. 결제된 것만 센 잔고이면 그 거래를 더해야 한다 (체결한 것까지 센 잔고이면 아래에서 쓰이지 않는다)
-      if (day <= y0) { if (near && t.type !== 'adjust' && !t.noEffect && day > cal.back(near.asof, us && g.parts.some(p => +p.lag === 3) ? 3 : 2) && (g.stated ? day < g.spans[0][0] : day < (g.events[0] || { day: '9999' }).day)) at(t).steps.push({ day, app: true, kind: t.type, qty: t.qty, by: byOf(t), price: t.price, fx: t.avgFx || fxOf({ day }) }); continue; }
+      if (x && !eve.held.has(x) && x.day <= y0) at(t).steps.push({ day: x.day, app: true, kind: t.type, qty: t.qty, by: byOf(t), price: t.price, fx: t.avgFx || fxOf(x) });
+      if (day <= y0) continue;
+      // 기준일을 12월 31일로 정한 계좌: 그날로 적은 처음 주식은 산 것이 아니고, 휴장일로 적은 거래는 기준일 앞의 것이다
+      if ((x && (eve.held.has(x) || x.day <= y0)) || (near && day < lead && none(chain, t) && isOpening({ t, day }))) { out.dropped.push({ e, t, g, day, held: true }); continue; }
       // 날짜만 다르게 적은 같은 거래. 2주 안에 값까지 같은 거래가 파일에 있는데 앱에는 그날 무렵에 적은 것이 없으면, 며칠 지나서 적으며 날짜를 고치지 않은 것이다
       const k = keys.get(key), alike = s => s.kind === t.type && Math.abs(s.qty - t.qty) < QTY_EPS && samePrice(t.price, s.price, t.market), noted = s => chain.some(o => o.t !== t && o.t.type === t.type && Math.abs(o.t.qty - t.qty) < QTY_EPS && daysApart(dayIn(o.e, o.t), s.day) <= NEAR_DAYS);
       const twin = k && t.type !== 'adjust' && k.steps.find(s => !s.app && alike(s) && (daysApart(s.day, day) <= NEAR_DAYS || (s.day < day && daysApart(s.day, day) <= 14 && !noted(s))));
       if (t.type === 'adjust' || !g.kept(day) || twin) out.dropped.push({ e, t, g, day, twin });
       else keep({ e, t, g, day });
-    }
+    } }
     // 거래 파일에 잔고수량 칸이 있으면 올해 첫 거래 직전의 수량을 안다 (증권사 계좌 둘을 앱의 한 계좌로 모으는 것이면 쓸 수 없다)
-    if (!g.parts.some(a => g.parts.some(b => otherAcct(a.no, b.no)))) for (const p of g.parts) for (const rows of groupBy(p.events.filter(x => x.day > y0 && x.left !== null && x.left !== undefined && signOf(x)), x => x.ticker).values()) {
+    if (oneBook(g.parts)) for (const p of g.parts) for (const rows of groupBy(p.events.filter(x => x.day > y0 && x.left !== null && x.left !== undefined && signOf(x)), x => x.ticker).values()) {
       const x = [...rows].sort((a, b) => a.i - b.i)[0], k = at(x), day = rows.map(r => r.day).sort()[0], blank = p.events.some(e => e.ticker === x.ticker && e.day === day && signOf(e) && !rows.includes(e));
       if (!blank && !k.steps.some(s => !s.app && s.day > y0 && s.day < day)) k.left = cleanQty(x.left - flowOf(x));
     }
@@ -2726,7 +2759,7 @@ function planAnew(job) {
     for (const r of g.base.rows) at(r).row = r;
     if (g.from !== 'start') for (const [key, v] of answers.now) { const k = keys.get(key); if (k) k.row = { ...k.row, qty: v.qty, avg: v.avg || (k.row || {}).avg || 0, fx: (k.row || {}).fx || 0, unsure: false }; }
     const span = (k, a, b) => k.steps.filter(s => s.day > a && s.day <= b), sumOf = (k, a, b) => total(span(k, a, b), s => s.by), cut = (b, n) => cutOf(g, b, g.zero && b === g.base ? 0 : n);
-    const next = g.from === 'start' && g.bals.filter(b => b !== g.base && b.asof > g.base.asof).pop(), rowIn = (b, k) => b.rows.find(r => idOf({ ...r, acct: g.acct }).key === k.key);
+    const next = g.from === 'start' && g.bals.filter(b => b !== g.base && b.asof > g.base.asof).pop();
     const first = (k, n, qty = k.row ? k.row.qty : 0) => {
       const [c, q] = k.anchor || [cut(g.base, n), qty];
       if (k.cuts.length) { place(k, c, q); measure(k); }
@@ -2856,19 +2889,13 @@ function planAnew(job) {
     for (const k of keys.values()) if (k.cuts.length) settleCuts(k);
     // 결제일로 조회한 파일에는 마지막 며칠의 거래가 아직 없다. 앱에 적어 둔 그 거래를 넣어야만 잔고(없으면 앱의 수량)와 이어지면 앱의 기록을 쓴다
     // 조회기간이 적혀 있지 않은 파일 가운데 하나가 빠진 것 같은 기간(blanks)의 앱 기록은, 없어야 수량이 이어질 때만 지운다
-    // (예전부터 가지고 있던 주식을 앱에 '매수'로 적어 둔 것은 그날의 거래가 아니다: 단가가 그날 시세와 크게 다르거나, 시작 잔고의 수량·평단과 같다)
-    const isOpening = ({ t, day }) => {
-      if (t.type !== 'buy') return false;
-      const now = closeAt(hist, idOf(t), day), was = priceOn(hist, idOf(t), addDay(day, -1)), row = near && rowIn(near, { key: idOf(t).key });
-      return (now > 0 && [now, was || now].every(c => Math.abs(Math.log(t.price / c)) > 0.1)) || !!(row && same(row.qty, t.qty) && (!(row.avg > 0) || Math.abs(t.price / row.avg - 1) < 0.03));
-    };
-    const lost = out.dropped.filter(x => x.g === g && !x.twin && !x.off && x.t.type !== 'adjust' && !isOpening(x)), blanks = g.stated ? [] : blanksOf(g.parts, cal, { y0: near && near.rows.length ? y0 : '', end: g.end, app: lost.map(x => x.day) }).filter(b => !(answers.blank && answers.blank.has(g.id + b.from))), inBlank = day => blanks.some(b => day >= b.from && day <= b.to);
+    const lost = out.dropped.filter(x => x.g === g && !x.twin && !x.off && !x.held && x.t.type !== 'adjust' && !isOpening(x)), blanks = g.stated ? [] : blanksOf(g.parts, cal, { y0: near && near.rows.length ? y0 : '', end: g.end, app: lost.map(x => x.day) }).filter(b => !(answers.blank && answers.blank.has(g.id + b.from))), inBlank = day => blanks.some(b => day >= b.from && day <= b.to);
     // (같은 날 같은 쪽의 거래가 파일에 있으면, 여러 건을 하나로 합쳐 적은 것일 뿐 빠진 것이 아니다)
     const recent = cal.back(g.end, 3), gapped = groupBy(lost.filter(x => inBlank(x.day)), x => idOf(x.t).key), late = groupBy(lost.filter(x => x.day > recent && !inBlank(x.day) && !((keys.get(idOf(x.t).key) || {}).steps || []).some(s => !s.app && s.day === x.day && s.kind === x.t.type)), x => idOf(x.t).key);
     // 표가 하루의 거래 중간에서 끊겼으면 빠진 기간과 맞닿은 날도 일부만 담겨 있다 → 그날 앱에 더 많이 적힌 만큼(torn)을 파일에 있던 거래로 보고 채운다
     const deals = g.events.filter(isTrade), rims = new Map(blanks.flatMap(b => [[deals.filter(x => x.day < b.from).pop(), b], [deals.find(x => x.day > b.to), b]]).filter(([x]) => x && x.day > y0).map(([x, b]) => [x.day, { x, b }]));
     g.torn = [];
-    const torn = groupBy([...groupBy(out.dropped.filter(x => x.g === g && rims.has(x.day) && x.t.type !== 'adjust' && !isOpening(x)), x => [idOf(x.t).key, x.day, x.t.type].join('\n')).values()].map(list => {
+    const torn = groupBy([...groupBy(out.dropped.filter(x => x.g === g && !x.held && rims.has(x.day) && x.t.type !== 'adjust' && !isOpening(x)), x => [idOf(x.t).key, x.day, x.t.type].join('\n')).values()].map(list => {
       const [{ t, day }] = list, { key, ticker, market, name } = idOf(t), { x, b } = rims.get(day), rows = ((keys.get(key) || {}).steps || []).filter(s => !s.app && s.day === day && s.kind === t.type), sum = total(list, y => y.t.qty), qty = cleanQty(sum - total(rows, s => s.qty));
       const mean = total(list, y => y.t.qty * y.t.price) / sum, rest = (mean * sum - total(rows, s => s.qty * s.price)) / qty, price = +(Math.abs(rest / mean - 1) < 0.2 ? rest : mean).toFixed(market === 'US' ? 4 : 0), head = day > b.to;
       return { key, by: t.type === 'buy' ? qty : -qty, qty, x: { ...x, kind: t.type, ticker, market, name, qty, price, amt: qty * price, fee: 0, tax: 0, left: null, hint: undefined, time: x.time && (head ? '00:00:01' : '23:59:59'), i: head ? -1 : 1e6, blank: b, host: x } };
@@ -3239,16 +3266,27 @@ function datedPrice(p) {
   const own = share([-1, 0, 1].map(n => addDay(p.asof, n)), 0.025), late = tol => share(Array.from({ length: 14 }, (_, n) => addDay(nowDay(p), -n)), tol);
   return own >= 0.5 ? own >= late(0.025) : list.length < 3 && own >= late(0.05);
 }
+// 이 잔고와 같은 칸에 함께 넣은 잔고 파일들의 종목까지 더한 수량 (나눠 저장한 잔고이면 한 파일에 없는 종목이 다른 파일에 있다)
+function slotStocks(p) {
+  const at = q => { const b = boxOf(q.x); return b && b.acct + '|' + b.kind; }, kin = at(p) ? F.parts.filter(q => q.t.type === 'balance' && q.cls === p.cls && at(q) === at(p)) : [p], seen = new Set();
+  return qtyMap(kin.filter(q => { const id = q.recs.map(r => r.ticker + ' ' + r.qty).sort().join(); return !seen.has(id) && seen.add(id); }).flatMap(q => q.recs));
+}
 // 거래와 견주어 [작년 말 것이어야 맞는 종목 수, 지금 것이어야 맞는 종목 수]: 하루 끝의 수량이 0 아래로 내려가지 않는 쪽 + 앱에 적힌 지금 수량과 맞는 쪽
+// 같은 칸에 잔고 파일이 둘이면 이 파일만 볼 때와 함께 더해 볼 때 가운데 한쪽으로 더 뚜렷한 것으로 센다 (나눠 저장한 것이면 더해야, 다시 받은 것이면 하나만 보아야 맞다)
 function dayFits(p, deals) {
-  const y0 = yearEnd(F.year - 1), mine = groupBy(mergeEvents(deals.filter(d => homeOf(d) === homeOf(p) && d.cls === p.cls && d.events.length)).filter(x => x.day > y0), x => x.ticker), rows = new Map(p.recs.filter(r => r.ticker).map(r => [r.ticker, r.qty])), have = heldIn(homeOf(p), p.cls);
-  const low = (start, list) => { let q = start; return [...groupBy(list, x => x.day)].sort((x, y) => x[0] < y[0] ? -1 : 1).every(([, l]) => (q += total(l, flowOf)) > -QTY_EPS); }, eq = (x, y) => Math.abs(x - y) < QTY_EPS, votes = [0, 0];
-  for (const [t, l] of mine) {
-    const q = rows.get(t) || 0, by = total(l, flowOf), now = have.get(t) || 0, can = [low(q, l), q - by > -QTY_EPS && low(q - by, l)];
-    if (can[0] !== can[1]) votes[can[0] ? 0 : 1]++;
-    if (now && !eq(by, 0) && (eq(q + by, now) || eq(q, now))) votes[eq(q, now) ? 1 : 0]++;
-  }
-  return votes;
+  const y0 = yearEnd(F.year - 1), mine = groupBy(mergeEvents(deals.filter(d => homeOf(d) === homeOf(p) && d.cls === p.cls && d.events.length)).filter(x => x.day > y0), x => x.ticker), have = heldIn(homeOf(p), p.cls);
+  const low = (start, list) => { let q = start; return [...groupBy(list, x => x.day)].sort((x, y) => x[0] < y[0] ? -1 : 1).every(([, l]) => (q += total(l, flowOf)) > -QTY_EPS); }, eq = (x, y) => Math.abs(x - y) < QTY_EPS;
+  const count = rows => {
+    const votes = [0, 0];
+    for (const [t, l] of mine) {
+      const q = rows.get(t) || 0, by = total(l, flowOf), now = have.get(t) || 0, can = [low(q, l), q - by > -QTY_EPS && low(q - by, l)];
+      if (can[0] !== can[1]) votes[can[0] ? 0 : 1]++;
+      if (now && !eq(by, 0) && (eq(q + by, now) || eq(q, now))) votes[eq(q, now) ? 1 : 0]++;
+    }
+    return votes;
+  };
+  const alone = count(qtyMap(p.recs)), both = count(slotStocks(p)), clear = ([a, b]) => Math.abs(a - b);
+  return clear(both) >= clear(alone) ? both : alone;
 }
 // 앱에 적힌 이 계좌의 지금 수량: 종목 → 수량
 const heldIn = (acct, cls) => new Map([...groupBy(pf.filter(s => (s.acct || '') === acct && clsOf(s) === cls), s => canonTicker(s.ticker, s.market))].map(([t, l]) => [t, cleanQty(total(l, s => s.qty))]));
@@ -3263,7 +3301,7 @@ function balanceDay(p, deals) {
 }
 function countAnew(deals) {
   const { year, years, shut } = yearFor(deals.flatMap(p => p.events).filter(isTrade).map(x => x.day));
-  Object.assign(F, { year, years, shut: shut || '', far: [], holes: [], edges: [], costs: [], clash: [], res: null, divs: null, mixed: null });
+  Object.assign(F, { year, years, shut: shut || '', far: [], holes: [], edges: [], costs: [], twins: [], res: null, divs: null, mixed: null });
   for (const p of F.parts) if (p.t.type === 'balance') { const day = setOf(p).asof || (boxOf(p.x) ? dayByBox(p, deals) : (!p.soft && p.told) || p.twin || balanceDay(p, deals)); Object.assign(p, { vague: !day, asof: day || F.today }); }
   if (shut) return;
   for (const p of deals) trustSpan(p, F.parts.some(q => q.t.type === 'balance' && !q.vague && q.recs.length && homeOf(q) === homeOf(p) && q.cls === p.cls && isStart(yearEnd(year - 1), q.asof)));
@@ -3393,7 +3431,7 @@ function acctCard(g, was, usd) {
   const late = a.late.length ? fold('late' + a.acct, `파일에 없는 종목 ${a.late.length}개: ${a.from ? korDay(a.y0) : `${y}년 1월 1일`}에도 가지고 계셨나요?`, `<div class="check-help">앱에 직접 넣으신 종목이라 언제 사셨는지 앱이 모릅니다. 체크하면 ${a.from ? '그날' : '1월 1일'}부터의 손익만, 풀면 산 가격부터의 손익을 셉니다.</div>` + a.late.map(x => `<label class="bk-line"><span><input type="checkbox"${x.on ? ' checked' : ''} onchange="broker.act('held',this)" data-id="${esc(x.key)}"> ${esc(x.name)}</span><span>${fmtQty(x.qty, x.market)}</span></label>`).join(''), true) : '';
   return card(`<div style="display:flex;justify-content:space-between;gap:10px"><b>${esc(acctName(a.acct))}</b><span>${y}년 손익</span></div><div class="yr-big ${tone(g.gain)}" style="text-align:right">${won(Math.round(g.gain))}</div>${old ? sub(`지금 앱에는 ${won(Math.round(old.gain))}`, 'text-align:right;margin-bottom:6px') : ''}`
     + pair('지금 평가금액', cash(g.value)) + pair(a.from ? '+ 판 금액' : '+ 올해 판 금액', cash(g.sells)) + pair(a.from ? '− 산 금액' : '− 올해 산 금액', cash(g.buys)) + (g.div ? pair('+ 받은 배당금 (세금 뺀 것)', cash(g.div)) : '') + (Math.abs(g.other) > 1 ? pair('− 입고·출고 등', won(g.other)) : '') + pair(`− ${startText(a)} 평가금액`, cash(g.start)) + typed
-    + proofOf(a) + eveNote(a) + nowNote(a) + tailNote(a) + zeroNote(a) + (left ? sub(left, 'margin-top:6px') : '') + late + sinceBox(a) + (u && u.start !== null ? fold('usd' + a.acct, '달러로 보기: HTS와 견주기', usdTable(u, { year: y, from: a.from }), true) : '') + (u && !u.mixed ? '' : fold('hts' + a.acct, '증권사의 실현손익과 견주기', bridge(g))), '');
+    + proofOf(a) + twinNote(a.acct) + bookNote(a.acct) + eveNote(a) + nowNote(a) + tailNote(a) + zeroNote(a) + (left ? sub(left, 'margin-top:6px') : '') + late + sinceBox(a) + (u && u.start !== null ? fold('usd' + a.acct, '달러로 보기: HTS와 견주기', usdTable(u, { year: y, from: a.from }), true) : '') + (u && !u.mixed ? '' : fold('hts' + a.acct, '증권사의 실현손익과 견주기', bridge(g))), '');
 }
 const baseText = acct => { const b = F.res.anew.base.get(acct); return b && b.from ? korDay(b.y0) : '작년 말'; };   // '작년 말' 또는 기준일의 전날
 const closeBoxes = list => '<div class="check-help">이 종목들은 그날의 종가를 찾지 못했습니다. 비워 두면 산 가격으로 계산합니다. 미국 주식은 달러로 적어 주세요.</div>' + list.map(k => {
@@ -3419,7 +3457,7 @@ function anewView() {
   const warn = (...x) => { html += warnCard(...x); }, quiet = A.waiting.filter(g => !g.parts.length), wrong = A.waiting.filter(g => g.parts.length);
   for (const g of wrong) warn(`'${esc(acctName(g.acct))}' 파일에는 ${y}년 거래가 없습니다`, `${longDay(g.parts[0].range ? g.parts[0].range[0] : '')} ~ ${longDay(g.end)} 거래만 있어 이 계좌는 새로 만들지 않습니다. ${y}년 거래내역을 골라 주세요.`);
   for (const g of quiet) warn(`'${esc(acctName(g.acct))}' ${PART_KO[g.cls]}의 거래내역이 없습니다`, F.parts.some(p => p.whole && p.side && p.cls === g.cls && homeOf(p) === g.acct) ? `넣으신 거래내역에는 배당만 있고 사고판 것이 없는데, 앱에는 ${y}년에 사고판 기록이 있습니다. 사고판 내역이 담긴 파일도 더해 주세요.` : `잔고만으로는 ${y}년 손익을 계산할 수 없습니다. 1월 1일부터 지금까지의 거래내역 파일도 더해 주세요.`, btn(`${y}년에 사고판 적이 없습니다`, 'quiet', g.id));
-  html += clashView();
+  html += twinAsks();
   if (!A.groups.length && !html) warn('사고판 기록이 없는 파일입니다', `배당만 적혀 있어 ${y}년을 새로 만들 수 없습니다. 거래내역 파일을 골라 주세요. 배당금만 맞추시려면 위의 '지금 기록에 더하기로 바꾸기'를 눌러 주세요.`);
   if (!A.groups.length) return html;
 
@@ -3608,13 +3646,13 @@ function slotRow(acct, kind, y) {
   return `<div class="bk-slot"><b>${slotName(kind, y)}</b><label>${files.length ? '더 고르기' : '파일 고르기'}<input type="file" multiple aria-label="${esc(`${acctName(acct)} ${slotName(kind, y)}`)}" data-id="slot" data-more="${esc(JSON.stringify([acct, kind]))}" onchange="broker.act('file',this)"></label></div>` + files.map(([id, b]) => {
     const d = doubtOf(id);
     return `<div class="bk-got"><span>📄 ${esc(b.name)}<br>${readText(id)}</span><button ${on('unslot', id)} aria-label="${esc(b.name)} 빼기">✕</button></div>` + (d ? `<div class="bk-odd">${esc(d.text)}<div class="check-btns">${d.to.map(([a, k, label]) => btn(label, 'toslot', id, JSON.stringify([a, k]))).join('')}${btn(d.keep, 'sure', id, d.why)}</div></div>` : '');
-  }).join('');
+  }).join('') + twinHint(acct, kind);
 }
 function slotsView() {
   const y = slotYear(), kinds = acct => F.anew || [...F.box.values()].some(b => b.acct === acct && b.kind === 'start') ? ['start', 'deals', 'now'] : ['deals', 'now'], accts = slotAccts(), has = (a, k) => [...F.box.values()].some(b => b.acct === a && b.kind === k), odd = [...F.box.keys()].filter(id => doubtOf(id)).length;
   const line = (t, text) => `<div class="bk-tip"><b>${t}</b><span>${text}</span></div>`;
   return (F.note ? `<div class="notice">${esc(F.note)}</div>` : '') + `<div class="bk-mode"><span><b>${F.anew ? `${y}년을 파일로 새로 만들기` : '지금 기록에 더하기'}</b></span></div>
-    <div class="check-help" style="font-size:13px;color:var(--text2)">계좌마다 칸에 맞춰 파일을 넣어 주세요. 넣으신 칸대로 읽습니다. 파일이 없는 계좌는 비워 두시면 그대로 둡니다.</div>
+    <div class="check-help" style="font-size:13px;color:var(--text2)">계좌마다 칸에 맞춰 파일을 넣어 주세요. 한 칸에 파일을 여러 개 넣어도 됩니다. 파일이 없는 계좌는 비워 두시면 그대로 둡니다.</div>
     ${F.anew ? line('1월 1일 잔고', `${y - 1}년 12월 31일 잔고도 됩니다. 그 뒤에 시작한 계좌는 비워 두세요`) + line('거래내역', `여러 개를 한꺼번에 골라도 됩니다. ${y - 1}년 12월 20일부터 받으시면 연말 며칠의 거래까지 정확합니다`) : line('거래내역', '여러 개를 한꺼번에 골라도 되고, 전에 넣은 기간과 겹쳐도 됩니다')}
     ${line('지금 잔고', '수량이 맞는지 확인합니다. 되도록 꼭 넣어 주세요')}
     ${accts.map(a => `<div class="check-item bk-acct"><b>${esc(acctName(a))}</b>${kinds(a).map(k => slotRow(a, k, y)).join('')}${has(a, 'deals') && !has(a, 'now') ? sub('지금 잔고를 넣지 않으면 수량이 맞는지 확인하지 못합니다', 'color:var(--gold)') : ''}</div>`).join('')}
@@ -3637,6 +3675,203 @@ function slotFiles() {
   const open = x => !isReady(x) || F.parts.some(p => p.x === x && p.cls !== 'X' && (!p.acct || (p.vague && isUsed(p)) || unsureDay(p))), ok = F.tables.filter(x => !open(x));
   return F.tables.filter(open).map(tableCard).join('') + `<div class="bk-mode" style="margin-top:4px"><span>파일 ${new Set(F.tables.map(x => x.from)).size}개를 읽었습니다</span>${btn('파일 더하거나 바꾸기', 'slots')}</div>` + (ok.length ? fold('files', '파일마다 읽은 내용', ok.map(tableCard).join('')) : '');
 }
+// ── 8-5. 한 계좌에 파일이 여럿일 때 ──
+// 잔고: 나누어 저장한 것이나 증권사 계좌 둘의 것이면 더하고, 같은 계좌의 잔고를 다시 받은 것이면 새것 하나만 쓴다.
+//   어느 쪽인지는 거래를 더하고 빼 본 것과 앱의 수량으로 가린다. 모르면 묻고, 답하기 전에는 넣지 않는다
+// 거래내역: 겹친 거래는 한 번만 센다. 증권사 계좌가 서로 다른 파일이면 똑같아 보이는 거래도 저마다 센다 (p.apart)
+const noOf = p => p.apart || p.no, oneBook = parts => !parts.some(p => p.mute) && !parts.some(a => parts.some(b => otherAcct(noOf(a), noOf(b))));   // oneBook = 모두 한 증권사 계좌의 파일로 볼 수 있는지 (아니면 파일의 잔고수량은 앱의 수량이 아니다)
+const rowId = r => r.ticker + ':' + r.market, sameNum = (a, b) => Math.abs(a - b) < QTY_EPS, qtyMap = rows => new Map([...groupBy(rows.filter(r => r.ticker), r => r.ticker)].map(([t, l]) => [t, total(l, r => r.qty)]));
+function sumRows(rows) {
+  return [...groupBy(rows, rowId).values()].map(l => {
+    if (l.length < 2) return l[0];
+    const qty = cleanQty(total(l, r => r.qty)), cost = total(l, r => r.avg * r.qty), all = k => l.every(r => r[k] > 0);
+    return { ...l[0], qty, avg: all('avg') ? cost / qty : 0, fx: all('avg') && all('fx') ? total(l, r => r.avg * r.qty * r.fx) / cost : 0, avgWon: all('avgWon') ? total(l, r => r.avgWon * r.qty) / qty : 0, unsure: l.some(r => r.unsure) };
+  });
+}
+// 기간이 겹치는 거래 파일 둘에 서로 없는 거래가 많으면 다른 증권사 계좌의 것이다 → 파일마다 묶음 번호 (모두 한 계좌로 보이면 null)
+// two = 증권사 계좌가 둘인 것을 잔고로 이미 안다. link = 겹친 거래가 한 건뿐이라 우연인지 모르는 파일도 같은 계좌의 것으로 본다
+function booksOf(deals, two, link) {
+  const trades = deals.map(p => p.events.filter(isTrade)), ends = trades.map(l => { const d = l.map(x => x.day).sort(); return [d[0], d[d.length - 1]]; }), divs = deals.map(p => p.recs.filter(isDiv)), pairs = [];
+  const daily = l => [...groupBy(l, t => [t.day, t.ticker, t.kind].join('|')).values()].map(l => ({ ...l[0], qty: total(l, t => t.qty) }));
+  const match = (x, y, same) => { const rest = [...y]; return x.filter(t => { const k = rest.findIndex(o => o.ticker === t.ticker && o.kind === t.kind && same(t, o)); return k >= 0 && rest.splice(k, 1); }).length; };
+  for (let i = 0; i < deals.length; i++) for (let j = 0; j < i; j++) {
+    if (otherAcct(deals[i].no, deals[j].no)) { pairs.push({ i, j, other: true }); continue; }
+    const a = ends[i][0] > ends[j][0] ? ends[i][0] : ends[j][0], b = ends[i][1] < ends[j][1] ? ends[i][1] : ends[j][1], [p, q] = [i, j].map(n => trades[n].filter(t => t.day >= a && t.day <= b)), [x, y] = [p, q].map(daily), n = Math.min(x.length, y.length), raw = Math.min(p.length, q.length);
+    // 똑같은 배당금은 같은 계좌의 파일이라는 근거로만 쓴다 (화면마다 세전·세후나 날짜가 달라, 다르다고 다른 계좌인 것은 아니다)
+    const pays = match(divs[i], divs[j], (t, o) => t.day === o.day && t.cur === o.cur && t.net > 0 && sameNum(t.net, o.net));
+    if (!n) { if (pays) pairs.push({ i, j, n: 0, hit: 0, miss: 0, weight: pays }); continue; }
+    // 마지막 날 도중에 받은 파일에는 그날의 거래가 덜 들어 있다
+    const early = (t, o) => t.day === b && o.day === b && (ends[i][1] === b && t.qty < o.qty || ends[j][1] === b && o.qty < t.qty);
+    const fills = match(p, q, (t, o) => t.day === o.day && sameNum(t.qty, o.qty) && samePrice(t.price, o.price, t.market)), days = match(x, y, (t, o) => t.day === o.day && (sameNum(t.qty, o.qty) || early(t, o)));
+    const hit = Math.max(days, fills / raw * n), near = Math.max(hit, match(x, y, (t, o) => sameNum(t.qty, o.qty) && daysApart(t.day, o.day) <= 5));   // near = 날짜 칸이 달라 며칠씩 밀린 것도 같은 것으로 센다
+    pairs.push({ i, j, n, hit, miss: n - near, few: raw < 2 && hit > 0 && (ends[i][0] >= ends[j][0] && ends[i][1] <= ends[j][1] || ends[j][0] >= ends[i][0] && ends[j][1] <= ends[i][1]), weight: Math.max(fills, days) + pays });
+  }
+  const odd = l => { const miss = total(l, o => o.miss), n = total(l, o => o.n); return miss >= 2 && miss * 3 >= n; }, seen = pairs.filter(o => !o.other);
+  if (!two && !pairs.some(o => o.other) && !seen.some(o => odd([o])) && !odd(seen)) return null;
+  // 계좌가 둘이면 거의 다 같아야 같은 계좌의 파일이다. 같은 거래가 많은 짝부터 잇고, 다른 계좌로 보이는 짝이 한 묶음에 들어가게 되면 잇지 않는다
+  const differ = pairs.filter(o => o.other || o.hit < o.n * 0.8), book = deals.map((p, i) => i);
+  for (const o of seen.filter(o => !differ.includes(o) && (link || !o.few)).sort((a, b) => b.weight - a.weight)) {
+    const [from, to] = [book[o.i], book[o.j]];
+    if (from !== to && !differ.some(d => [book[d.i], book[d.j]].sort().join() === [from, to].sort().join())) book.forEach((b, k) => { if (b === from) book[k] = to; });
+  }
+  return differ.length ? book : null;
+}
+function gatherBalances() {
+  const y0 = F.anew ? yearEnd(F.year - 1) : '';
+  F.twins = [];
+  for (const p of F.parts) {
+    Object.assign(p, { apart: '', mute: false });
+    if (p.t.type !== 'balance') continue;
+    p.rows = holdRows(p);
+    p.undated = !!y0 && isStart(y0, p.asof) && !datedPrice(p);
+    if (p.undated) p.rows = p.rows.map(r => ({ ...r, now: 0 }));
+  }
+  return [...groupBy(F.parts.filter(p => isUsed(p) && !p.vague), p => homeOf(p) + '|' + p.cls).values()].flatMap(list => settleTwins(list, y0));
+}
+const touched = p => +p.x.from.split('|').pop() || 0, nearAvg = (a, b, tol = 0.01) => a.avg > 0 && b.avg > 0 && Math.abs(a.avg - b.avg) <= Math.max(a.avg, b.avg) * tol;   // touched = 파일을 저장한 때
+// 두 잔고에 함께 있는 종목이 절반 넘게 수량도 평단도 같으면 같은 계좌의 잔고다
+function kinRows(p, q) {
+  const both = p.rows.flatMap(r => q.rows.filter(o => rowId(o) === rowId(r)).map(o => [r, o]));
+  return both.length > 0 && both.filter(([a, b]) => sameNum(a.qty, b.qty) && (nearAvg(a, b) || (!(a.avg > 0 && b.avg > 0) && both.length > 1))).length * 2 >= both.length;
+}
+function settleTwins(list, y0) {
+  const deals = list.filter(p => p.t.type === 'trades' && p.events.length), bals = list.filter(p => p.t.type === 'balance'), acct = homeOf(list[0]), { cls } = list[0], out = [], own = { start: [], now: [] };
+  const sideOf = p => y0 && isStart(y0, p.asof) ? 'start' : 'now', known = p => p.rows.filter(r => r.avg > 0).length, nearer = (a, b) => sideOf(a) === 'start' ? daysApart(a.asof, y0) < daysApart(b.asof, y0) : a.asof > b.asof;
+  // 내용이 같은 파일은 하나만 둔다 (평단이 적힌 것으로, 날짜는 작년 말이나 지금에 가까운 것으로)
+  const alike = (a, b) => a.rows.length === b.rows.length && !otherAcct(a.no, b.no) && a.rows.every(x => b.rows.some(y => rowId(y) === rowId(x) && sameNum(x.qty, y.qty) && (!(x.avg > 0 && y.avg > 0) || nearAvg(x, y, a.rows.length > 1 ? 0.01 : 5e-4))));
+  for (const p of [...bals].sort((a, b) => known(b) - known(a))) { const l = own[sideOf(p)], i = l.findIndex(q => alike(q, p)); if (i < 0) l.push(p); else if (nearer(p, l[i])) l[i] = { ...l[i], asof: p.asof }; }
+  const put = (use, rows, asof) => out.push({ acct: use[0].acct, cls, asof, rows, loose: use.some(p => p.loose), basis: use.every(p => p.t.basis === use[0].t.basis) ? use[0].t.basis : '' });
+  // 거래를 세는 방법들: 겹친 것은 모두 한 번만, 증권사 계좌가 둘로 보이면 계좌마다 한 번씩, 파일마다 따로 (맞춰 볼 지금 잔고가 있을 때만)
+  const merged = mergeEvents(deals), each = deals.flatMap(p => p.events), byStock = l => groupBy([...l].sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0), x => x.ticker), counts = [{ l: merged, book: null }];
+  const split = each.length > merged.length && F.ans.twin.get(bookKey(acct, cls)) !== 'one';
+  if (split) {
+    for (const cut of [booksOf(deals, true, true), booksOf(deals, true)]) if (cut) counts.push({ l: [...new Set(cut)].flatMap(b => mergeEvents(deals.filter((p, i) => cut[i] === b))), book: cut });
+    if (own.now.length) counts.push({ l: each, book: deals.map((p, i) => i) });
+  }
+  for (const c of counts) { c.flow = byStock(c.l); c.text = [...c.flow].map(([t, l]) => [t, l.length, cleanQty(total(l, flowOf))].join()).sort().join('|'); }
+  const ledgers = counts.filter((c, i) => !counts.slice(0, i).some(o => o.text === c.text)), flows = ledgers.map(c => c.flow);
+  if (own.start.length < 2 && own.now.length < 2 && flows.length < 2) { for (const p of [...own.start, ...own.now]) put([p], p.rows, p.asof); return out; }
+
+  // 파일이 끝난 뒤에 앱에 적은 거래. 결제 전이라 파일에는 없지만 지금 잔고에는 들어 있을 수 있다
+  const end = each.map(x => x.day).sort().pop() || '', tail = groupBy(journalLog.flatMap(e => (e.trades || []).filter(t => ['buy', 'sell'].includes(t.type) && t.ticker && (t.acct || '') === acct && clsOf(t) === cls).map(t => ({ day: sessionDay(e, t), ticker: canonTicker(t.ticker, t.market), kind: t.type, qty: t.qty }))).filter(x => end && x.day > end), x => x.ticker);
+  const net = (f, t, a, b) => total((f.get(t) || []).filter(x => x.day > a && x.day <= b), flowOf), app = heldIn(acct, cls), has = (w, t) => w.map.get(t) || 0;
+  // 한쪽 잔고를 볼 수 있는 방법들: 모두 더하기, 겹치는 종목은 한 번만, 가장 가까운 날의 것끼리, 하나만
+  const waysOf = l => {
+    if (!l.length) return { own: l, ways: [null] };
+    const way = (id, use, rows, asof) => ({ id, use, rows, asof, map: qtyMap(rows), adds: ['add', 'join', 'last'].includes(id) }), asof = l.map(p => p.asof).sort().pop(), last = l.filter(p => p.asof === asof), spread = last.length < l.length;
+    if (l.length < 2) return { own: l, ways: [way(l[0].id, l, l[0].rows, asof)] };
+    // 앞선 날의 파일에만 있는 종목은 그 뒤의 거래를 더해 날짜를 맞춘다
+    const aged = [...l].sort((a, b) => a.asof < b.asof ? 1 : a.asof > b.asof ? -1 : 0).map(p => p.asof === asof ? p.rows : p.rows.map(r => {
+      const by = l.some(q => q.asof > p.asof && q.rows.some(o => rowId(o) === rowId(r))) ? 0 : net(flows[0], r.ticker, p.asof, asof);
+      return sameNum(by, 0) ? r : { ...r, qty: cleanQty(r.qty + by), ...(by > 0 && { avg: 0, fx: 0, avgWon: 0 }) };
+    }).filter(r => r.qty > QTY_EPS)), twice = [...groupBy(aged.flat(), rowId).values()].filter(x => x.length > 1), side = { own: l, asof, last, spread, twice, ways: [way('add', l, sumRows(aged.flat()), asof)] };
+    if (l.every((a, i) => l.every((b, j) => i === j || otherAcct(a.no, b.no)))) return { ...side, sure: true };   // 계좌번호가 모두 다르다
+    side.even = twice.length > 0 && twice.every(x => x.every(r => sameNum(r.qty, x[0].qty)));
+    if (side.even) side.ways.push(way('join', l, [...groupBy(aged.flat(), rowId).values()].map(x => x[0]), asof));
+    if (spread && last.length > 1) side.ways.push(way('last', last, sumRows(last.flatMap(p => p.rows)), asof));
+    side.ways.push(...(y0 && sideOf(l[0]) === 'start' ? l : last).map(p => way(p.id, [p], p.rows, p.asof)));
+    return side;
+  };
+  const S = waysOf(own.start), N = waysOf(own.now), stocks = [...new Set([...S.ways, ...N.ways].filter(Boolean).flatMap(w => [...w.map.keys()]).concat([...flows[0].keys()]))];
+  // 종목마다 u = 작년 말 수량에 거래를 더하면 지금 수량이 되는지, v = 그렇거나 앱의 수량과 같은지
+  const reach = (s, f, t, to) => { const q = has(s, t) + net(f, t, s.asof, to); return [q, q + net(tail, t, s.asof, to)]; };
+  const tries = S.ways.flatMap(s => N.ways.flatMap(n => flows.map((f, i) => { const u = stocks.map(t => !!s && reach(s, f, t, n ? n.asof : '9999').some(q => sameNum(q, n ? has(n, t) : app.get(t) || 0))); return { s, n, i, u, v: stocks.map((t, k) => u[k] || (!!n && sameNum(has(n, t), app.get(t) || 0))) }; })));
+  const won = (a, b, m, only) => a[m].filter((x, i) => x && !b[m][i] && (!only || only.has(stocks[i]))).length, score = (c, m) => c[m].filter(Boolean).length, sound = (c, m) => score(c, m) * 4 >= stocks.length * 3;
+  // k(s 작년 말, n 지금, i 거래)의 방법마다 가장 잘 맞는 짝을 찾고, 그 가운데 다른 모든 것보다 뚜렷이 나은 것 (없으면 null)
+  const bestOf = (k, m) => [...new Set(tries.map(c => c[k]))].map(w => tries.filter(c => c[k] === w).sort((a, b) => score(b, m) - score(a, m) || a.i - b.i)[0]).sort((a, b) => score(b, m) - score(a, m));
+  const clear = (k, m) => { const [a, ...rest] = bestOf(k, m); return rest.length && rest.every(b => won(a, b, m) > won(b, a, m) * 3) ? a : null; };
+  const both = own.start.length > 1 && own.now.length > 1 && tries.find(c => c.s.id === 'add' && c.n.id === 'add' && c.u.every(Boolean));
+  // p가 q보다 앞선 날의 같은 계좌 잔고인지: q에서 그 뒤의 거래를 거꾸로 빼면 p가 되는 날이 있다
+  const days = [...new Set([...merged, ...[...tail.values()].flat()].map(x => x.day))].sort(), before = (p, q) => {
+    const a = qtyMap(p.rows), b = qtyMap(q.rows), all = [...new Set([...a.keys(), ...b.keys()])];
+    // 종목이 한둘뿐이면 우연히 맞기 쉬우므로, q가 작년 말 잔고에 거래를 더한 것과도 같아야 한다
+    if (all.length < 3 && !(S.ways.length === 1 && S.ways[0] && all.every(t => reach(S.ways[0], flows[0], t, q.asof).some(v => sameNum(v, b.get(t) || 0))))) return false;
+    return [tail, new Map()].some(more => days.some(d => all.filter(t => !sameNum((b.get(t) || 0) - total([...(flows[0].get(t) || []), ...(more.get(t) || [])].filter(x => x.day >= d), flowOf), a.get(t) || 0)).length <= Math.floor(all.length / 4)));
+  };
+  const oneAcct = (p, q) => !otherAcct(p.no, q.no) && (kinRows(p, q) || before(p, q) || before(q, p));
+
+  const choose = (side, k) => {
+    const { ways, twice, even, spread, own: l } = side, m = k === 's' ? 'u' : 'v';
+    if (!l.length) return null;
+    if (l.length < 2 || side.sure) return { way: ways[0], how: l.length < 2 ? '' : 'said' };
+    const find = id => ways.find(w => w.id === id), key = l.map(p => p.id).sort().join('+'), told = find(F.ans.twin.get(key)), c = clear(k, m), by = c && c[k], ids = new Set(twice.map(x => x[0].ticker)), boxed = l.every(p => boxOf(p.x)), as = (way, how) => ({ key, way, how, best: c && sound(c, 'u') ? by : null });
+    const singles = ways.filter(w => !w.adds), only = singles.length === 1 ? singles[0] : null, nearest = [...singles].sort((a, b) => daysApart(a.asof, y0) - daysApart(b.asof, y0))[0];
+    if (told) return as(told, 'told');
+    if (!boxed && spread) return { way: k === 's' ? nearest : find('last') || only, how: '' };
+    if (!twice.length) return F.ans.twin.get(key) !== '?' && !(by && !by.adds && sound(c, m)) ? as(ways[0], 'split') : as(ways[0], 'ask');
+    if (F.ans.twin.get(key) === '?') return as(by || ways[0], 'ask');
+    const one = l.every((p, i) => l.every((q, j) => j >= i || oneAcct(p, q)));
+    // 더하기: 겹치는 종목에서도 더해야만 맞을 때
+    if (!one && by && by.id === 'add' && bestOf(k, m).slice(1).every(o => won(c, o, m, ids) > won(o, c, m, ids) * 3)) return as(by, 'fit');
+    if (both) return as(both[k], 'fit');
+    if (by && by.id === 'last' && l.every(p => by.use.includes(p) || by.use.some(q => oneAcct(p, q)))) return as(by, 'late');
+    if (k === 's') {
+      // 작년 말 잔고: 지금 잔고가 있으면 거래를 더해 맞는 쪽, 날짜가 적혀 있으면 작년 말에 가까운 쪽. 지금 잔고가 없으면 앱의 수량만으로 하나를 고르지는 않는다
+      if (by && (N.ways[0] ? by.id !== 'add' && by.id !== 'last' : one && by.id === 'join' && sound(c, 'u'))) return as(by, by.id === 'join' ? 'once' : 'fit');
+      return spread && one ? as(nearest, 'late') : as(ways[0], 'ask');
+    }
+    // 지금 잔고: 같은 계좌의 것이 뚜렷할 때만 새것을 쓰거나 합친다. 한쪽에만 있는 종목은 그사이에 판 것인지, 나눠 저장한 것인지 본다
+    if (one) {
+      const order = [...l].sort((a, b) => a.asof < b.asof ? 1 : a.asof > b.asof ? -1 : touched(b) - touched(a)), [top, next] = order, from = S.ways.length === 1 ? S.ways[0] : null;
+      const first = top.asof !== next.asof || touched(top) - touched(next) > 1000 ? find(top.id) : by && !by.adds && l.every(p => by.use.includes(p) || before(p, by.use[0])) ? by : null, base = first || ways[0];
+      const follow = stocks.filter(t => has(base, t) && app.get(t)), trust = app.size > 0 && follow.filter(t => sameNum(has(base, t), app.get(t))).length * 2 >= follow.length;
+      const lone = stocks.filter(t => l.some(p => p.rows.some(r => r.ticker === t)) && !l.every(p => p.rows.some(r => r.ticker === t))), state = new Map(lone.map(t => {
+        const q = Math.max(...l.map(p => qtyMap(p.rows).get(t) || 0)), h = app.get(t) || 0, e = from && reach(from, flows[0], t, base.asof)[1], is = v => from ? sameNum(e, v) && (!trust || sameNum(h, v)) : trust && sameNum(h, v);
+        return [t, is(0) ? 'sold' : is(q) ? 'held' : '?'];
+      })), gone = first ? lone.filter(t => !has(first, t)) : lone;
+      if (gone.length && even && gone.every(t => state.get(t) === 'held')) return as(find('join'), 'once');
+      const mine = w => tries.filter(o => o.n === w).sort((a, b) => score(b, m) - score(a, m))[0];
+      if (first && gone.every(t => state.get(t) === 'sold') && ways.every(w => w === first || won(mine(first), mine(w), m) >= won(mine(w), mine(first), m))) return as(first, 'late');
+    }
+    return as(by || (twice.length * 2 <= Math.min(...l.map(p => p.rows.length)) ? ways[0] : find(l[l.length - 1].id) || ways[0]), 'ask');
+  };
+  const picks = [[S, 's'], [N, 'n']].map(([side, k]) => ({ side, ...choose(side, k) })).filter(p => p.way);
+  for (const { side, way, how, key, side: { own: l, twice = [] }, best } of picks) {
+    put(way.use, way.rows, way.asof);
+    if (side === N && way.use.length < l.length) for (const old of groupBy(l.filter(p => p.asof < way.asof), p => p.asof).values()) if (old.length < 2) put(old, old[0].rows, old[0].asof);   // 앞선 날의 잔고로는 그날의 수량을 확인한다
+    if (key) F.twins.push({ key, acct: l[0].acct, home: acct, cls, side: side === S ? 'start' : 'now', own: l, twice, way, how, best, ways: side.ways });
+  }
+  // 거래 파일: 따로 세어야 잔고와 맞거나, 겹친 기간의 거래가 서로 다르면 증권사 계좌가 다른 것이다
+  const two = picks.some(p => p.way.id === 'add' && (p.side.twice || []).length), sum = flows.length > 1 && clear('i', 'u');
+  if (split) {
+    // 맞춰 볼 지금 잔고가 없으면, 앱의 수량은 틀렸을 수 있으므로 파일끼리 견준 것을 먼저 믿는다
+    const files = booksOf(deals, two), book = sum && (own.now.length || files) ? ledgers[sum.i].book || (own.now.length ? null : files) : files;
+    if (book) deals.forEach((p, i) => { p.apart = String(1001 + book[i]); });
+  }
+  if (two) for (const p of deals) p.mute = true;
+  return out;
+}
+const nick = p => { const name = p.x.file.replace(/\.\w{2,5}$/, ''); return name.length > 24 ? name.slice(0, 22) + '…' : name; }, nicks = l => l.map(p => `'${esc(nick(p))}'`).join(', ');
+const twinName = t => t.side === 'start' ? `${F.year}년 1월 1일 잔고` : F.anew ? '지금 잔고' : '잔고';
+// 어느 것을 쓸지 모르는 잔고 파일들. 어느 파일이 새것인지 알 수 있게 저장한 때를 함께 적는다
+const twinAsks = () => F.twins.filter(t => t.how === 'ask').map(t => {
+  const ids = new Set(t.twice.map(l => rowId(l[0]))), first = t.best && !t.best.adds ? t.best.id : '', n = t.own.length, when = p => { const d = new Date(touched(p)); return touched(p) > 1.4e12 ? ` <span style="color:var(--muted)">${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} 저장</span>` : ''; };
+  const lines = [...t.own].sort((a, b) => touched(a) - touched(b)).map(p => { const l = [...p.rows].sort((a, b) => ids.has(rowId(b)) - ids.has(rowId(a))).slice(0, 3); return `<b style="word-break:break-all">${esc(nick(p))}</b>${when(p)}<br>${l.map(r => `${esc(r.name || r.ticker)} ${fmtQty(r.qty, r.market)}`).join(', ')}${p.rows.length > 3 ? ` 등 ${p.rows.length}종목` : ''}${p.id === first ? ' (거래내역과 맞음)' : ''}`; });
+  const label = w => w.id === 'add' ? (n > 2 ? `${n}개를 더하기` : '두 파일 더하기') : w.id === 'join' ? '합치고, 겹치는 종목은 한 번만' : w.id === 'last' ? `${lineDay(w.asof)} 것 ${w.use.length}개만 더하기` : `'${nick(w.use[0])}'만 쓰기`;
+  return warnCard(`'${esc(acctName(t.acct))}' ${twinName(t)} 파일이 ${n}개입니다`, `${lines.join('<br>')}<br>증권사 계좌가 둘이거나 나눠 저장한 것이면 더하고, 같은 계좌의 잔고를 다시 받은 것이면 맞는 파일 하나만 골라 주세요.`, t.ways.map(w => btn(label(w), 'twin', t.key, w.id)).join(''));
+}).join('');
+// 여러 잔고 파일을 어떻게 썼는지
+const twinNote = (home, cls) => F.twins.filter(t => t.how !== 'ask' && t.home === home && (!cls || t.cls === cls)).map(t => {
+  const rest = t.own.filter(p => !t.way.use.includes(p)), n = t.own.length, part = new Set(F.twins.map(x => x.cls)).size > 1 ? `${PART_KO[t.cls]} ` : '', use = `${part}${twinName(t)}는 ${nicks(t.way.use)}${t.way.use.length > 1 ? '을 더했습니다' : '을(를) 썼습니다'}.`;
+  const text = rest.length ? `${use} ${nicks(rest)}은(는) ${t.how === 'told' ? '쓰지 않았습니다.' : t.how === 'late' ? '더 예전 잔고로 보여 쓰지 않았습니다.' : '거래와 맞지 않아 쓰지 않았습니다.'}` : t.way.id === 'join' ? `${part}${twinName(t)} 파일 ${n}개를 합치고, 겹치는 종목은 한 번만 셌습니다.` : `${part}${twinName(t)} 파일 ${n}개를 ${t.twice.length ? '더했습니다' : '합쳤습니다'}.`;
+  return sub(text, 'margin-top:8px') + (t.how === 'said' ? '' : `<div class="check-btns" style="margin-top:4px">${btn('다르게 고르기', 'twin', t.key, '?')}</div>`);
+}).join('');
+// 거래 파일을 증권사 계좌 여럿의 것으로 보고 센 것도 알린다. 잘못 본 것이면 되돌릴 수 있다 (파일에 계좌번호가 적혀 있으면 알릴 것이 없다)
+const bookKey = (home, cls) => ['d', home, cls].join('|');
+const bookNote = home => [...groupBy(F.parts.filter(p => p.t.type === 'trades' && isUsed(p) && p.cls !== 'X' && homeOf(p) === home && p.events.length), p => p.cls)].map(([cls, l]) => {
+  const key = bookKey(home, cls), one = F.ans.twin.get(key) === 'one';
+  if (!one && (l.every(p => !p.apart) || l.every(p => p.no))) return '';
+  return sub(one ? '거래 파일을 모두 한 계좌의 것으로 보고, 겹친 거래는 한 번만 셌습니다.' : `거래 파일 ${l.length}개에 다른 증권사 계좌의 것이 섞여 있다고 보고, 똑같은 거래도 계좌마다 따로 셌습니다.`, 'margin-top:8px') + `<div class="check-btns" style="margin-top:4px">${btn(one ? '계좌마다 따로 세기' : '모두 한 계좌의 것입니다', 'twin', key, one ? '' : 'one')}</div>`;
+}).join('');
+// 칸 화면: 한 칸에 파일을 둘 넘게 넣으면 어떻게 볼지 바로 알려 준다
+function twinHint(acct, kind) {
+  const files = new Set(F.parts.filter(p => { const b = boxOf(p.x); return b && b.acct === acct && b.kind === kind && p.cls !== 'X'; }).map(p => p.x.from)).size;
+  if (kind === 'deals') return files > 1 ? sub(`✓ 파일 ${files}개를 이어서 봅니다. 기간이 겹쳐도 같은 거래는 한 번만 셉니다`, 'margin:4px 0 8px') : '';
+  return [...groupBy(F.parts.filter(p => { const b = boxOf(p.x); return b && b.acct === acct && b.kind === kind && p.t.type === 'balance' && p.cls !== 'X'; }), p => p.cls).values()].filter(l => new Set(l.map(p => p.x.from)).size > 1).map(l => {
+    const maps = l.map(p => qtyMap(p.recs)), text = m => [...m].map(([t, q]) => t + ' ' + cleanQty(q)).sort().join(), twice = [...groupBy(maps.flatMap(m => [...m.keys()]), t => t).values()].some(x => x.length > 1);
+    return sub(!twice ? `✓ 파일 ${l.length}개의 종목을 합쳐서 봅니다` : new Set(maps.map(text)).size < 2 ? '✓ 내용이 같은 파일이라 한 번만 셉니다' : '같은 종목이 든 파일이 있습니다. 더할지 하나만 쓸지 거래내역과 맞춰 보고, 모르면 여쭤봅니다', 'margin:4px 0 8px');
+  }).join('');
+}
 
 // ── 9. 넣기 화면 ──
 // 파일 고르기 → 읽기 → 무엇이 바뀌는지 보여 주기 → [앱에 넣기]. 누르기 전에는 앱의 기록을 바꾸지 않는다
@@ -3646,8 +3881,8 @@ const KINDS_KO = { buy: '매수', sell: '매도', in: '입고', out: '출고', c
 const ROLE_KO = [['', '(상관없음)'], ['date', '거래한 날'], ['sday', '결제일'], ['time', '시각'], ['kind', '매수·매도 구분'], ['code', '종목코드'], ['name', '종목명'], ['qty', '수량'], ['price', '단가'], ['amt', '금액'], ['fee', '수수료'], ['tax', '세금'], ['net', '정산금액'], ['left', '잔고 수량'], ['cur', '통화'], ['fx', '환율'],
   ['bq', '매수 수량'], ['bp', '매수 단가'], ['ba', '매수 금액'], ['sq', '매도 수량'], ['sp', '매도 단가'], ['sa', '매도 금액'], ['avg', '매입 단가'], ['cost', '매입 금액'], ['now', '현재가'], ['value', '평가 금액']];
 let F = null, turn = 0;
-const fresh = anew => ({ step: 'pick', anew: !!anew, year: 0, years: [], pick: 0, shut: '', say: '', err: '', note: '', tables: [], bad: [], locked: [], keys: [], opened: 0, parts: [], set: new Map(), forms: { ...memo().forms }, tried: new Set(), names: new Map(), asked: new Set(), skip: new Set(), unknown: [], hist: null, cal: null, today: localDay(), res: null, far: [], edges: [], holes: [], clash: [], mixed: null, stamp: '', edit: '', more: new Set(), slots: false, box: new Map(), extra: [],
-  ans: { now: new Map(), avg: new Map(), keep: new Set(), move: new Set(), real: new Map(), hand: new Set(), div: new Map(), close: new Map(), quiet: new Set(), held: new Map(), zero: new Map(), from: new Map(), blank: new Set(), split: new Map(), edge: new Map(), tail: new Map() } });   // close = 적어 준 작년 말 종가, quiet = 올해 거래가 없었다고 답한 계좌, held = 파일에 없는 종목을 작년 말에도 가지고 있었는지, zero = 첫 거래 앞에는 주식이 없던 계좌인지, from = 고른 기준일, blank = 빠진 것 같다고 했지만 조회한 것이 맞는 기간(계좌|시장 + 첫날), split = 파일에 없는 분할(종목 + 날)을 넣을지, edge = 작년 말 잔고가 며칠 앞까지의 거래를 담았는지(ns)와 고를 수 없다고 한 종목(not), tail = 지금 잔고에 없는 앱의 마지막 며칠 기록을 넣을지(app) 잔고대로 할지(bal)
+const fresh = anew => ({ step: 'pick', anew: !!anew, year: 0, years: [], pick: 0, shut: '', say: '', err: '', note: '', tables: [], bad: [], locked: [], keys: [], opened: 0, parts: [], set: new Map(), forms: { ...memo().forms }, tried: new Set(), names: new Map(), asked: new Set(), skip: new Set(), unknown: [], hist: null, cal: null, today: localDay(), res: null, far: [], edges: [], holes: [], twins: [], mixed: null, stamp: '', edit: '', more: new Set(), slots: false, box: new Map(), extra: [],
+  ans: { now: new Map(), avg: new Map(), keep: new Set(), move: new Set(), real: new Map(), hand: new Set(), div: new Map(), close: new Map(), quiet: new Set(), held: new Map(), zero: new Map(), from: new Map(), blank: new Set(), split: new Map(), edge: new Map(), tail: new Map(), twin: new Map() } });   // close = 적어 준 작년 말 종가, quiet = 올해 거래가 없었다고 답한 계좌, held = 파일에 없는 종목을 작년 말에도 가지고 있었는지, zero = 첫 거래 앞에는 주식이 없던 계좌인지, from = 고른 기준일, blank = 빠진 것 같다고 했지만 조회한 것이 맞는 기간(계좌|시장 + 첫날), split = 파일에 없는 분할(종목 + 날)을 넣을지, edge = 작년 말 잔고가 며칠 앞까지의 거래를 담았는지(ns)와 고를 수 없다고 한 종목(not), tail = 지금 잔고에 없는 앱의 마지막 며칠 기록을 넣을지(app) 잔고대로 할지(bal)
 const draw = () => { if (journalView === 'files' && document.getElementById('journal-modal').classList.contains('open')) renderJournalContent(); };
 
 // ① 파일 읽기
@@ -3863,24 +4098,6 @@ function holdRows(p) {
     return { ...r, qty, avg: list.every(x => x.avg > 0) ? cost / qty : 0, fx, unsure: odd, rows: list.length, ...(r.avgWon && { avgWon: list.every(x => x.avgWon > 0) ? total(list, x => x.avgWon * x.qty) / qty : 0 }) };
   });
 }
-// 같은 계좌·같은 날의 잔고 파일이 여럿이면: 내용이 같으면 하나로, 계좌번호가 다르면 더하고, 그 밖에 서로 다르면 쓰지 않고 알린다
-function gatherBalances() {
-  const out = [];
-  F.clash = [];
-  for (const p of F.parts) if (p.t.type === 'balance') {
-    p.rows = holdRows(p);
-    p.undated = !!F.anew && isStart(yearEnd(F.year - 1), p.asof) && !datedPrice(p);
-    if (p.undated) p.rows = p.rows.map(r => ({ ...r, now: 0 }));
-  }
-  for (const list of groupBy(F.parts.filter(p => p.t.type === 'balance' && isUsed(p) && !p.vague), p => [homeOf(p), p.cls, p.asof].join('|')).values()) {
-    const same = (a, b) => a.rows.length === b.rows.length && a.rows.every(x => b.rows.some(y => y.ticker === x.ticker && y.market === x.market && Math.abs(x.qty - y.qty) < QTY_EPS)), own = [];
-    for (const p of [...list].sort((a, b) => b.rows.filter(r => r.avg > 0).length - a.rows.filter(r => r.avg > 0).length)) if (!own.some(q => same(q, p) && !otherAcct(q.no, p.no))) own.push(p);
-    if (own.length > 1 && !own.every((a, i) => own.every((b, j) => i === j || otherAcct(a.no, b.no)))) { F.clash.push(own); continue; }
-    const rows = own.length < 2 ? own[0].rows : [...groupBy(own.flatMap(p => p.rows), r => r.ticker + ':' + r.market).values()].map(l => { const qty = cleanQty(total(l, r => r.qty)); return l.length < 2 ? l[0] : { ...l[0], qty, avg: l.every(r => r.avg > 0) ? total(l, r => r.avg * r.qty) / qty : 0, fx: 0, avgWon: l.every(r => r.avgWon > 0) ? total(l, r => r.avgWon * r.qty) / qty : 0, unsure: l.some(r => r.unsure) }; });
-    out.push({ acct: own[0].acct, cls: own[0].cls, asof: own[0].asof, rows, loose: own.some(p => p.loose), basis: own.every(p => p.t.basis === own[0].t.basis) ? own[0].t.basis : '' });
-  }
-  return out;
-}
 // 미국 거래의 단가를 원화로만 적은 표: 단가가 종가에 환율을 곱한 것쯤 된다 → 그날의 환율로 나눈다
 function toDollar(p) {
   const fx = x => x.fx || rateOn(F, x.day), T = p.recs.filter(x => isTrade(x) && x.ticker && x.price > 0).map(x => [x, priceOn(F.hist, x, x.day), fx(x)]).filter(t => t[1] > 0 && t[2] > 0);
@@ -3911,6 +4128,7 @@ function count() {
   F.due = false;
   sort();
   for (const p of F.parts) {
+    Object.assign(p, { apart: '', mute: false });   // 앞서 계산할 때 증권사 계좌를 나눠 본 것은 잊고 새로 본다
     const mine = setOf(p), by = mine.hand ? undefined : acctByBox(p);
     if (by !== undefined) mine.acct = by;
     else if (mine.acct === undefined) { mine.acct = p.cls === 'X' ? LEFT_OUT : guessAcct(p); mine.weak = !!p.weak; }
@@ -3999,6 +4217,7 @@ const blocks = () => [
   ...(F.unknown.length ? [`어느 종목인지 모르는 이름이 ${F.unknown.length}개 있습니다`] : []),
   ...F.parts.filter(p => !p.acct).map(p => `${p.x.file}: 계좌를 골라 주세요`),
   ...F.parts.filter(p => p.vague && isUsed(p)).map(p => `${p.x.file}: 언제의 잔고인지 골라 주세요`),
+  ...F.twins.filter(t => t.how === 'ask').map(t => `${acctName(t.acct)} ${twinName(t)}: 파일 ${t.own.length}개를 더할지, 하나만 쓸지 골라 주세요`),
   ...(F.res && F.res.anew ? F.res.anew.groups.filter(g => g.edge && g.edge.k).map(g => `${acctName(g.acct)} ${g.edge.k.name}: 지금 몇 주인지 골라 주세요`) : []),
 ];
 
@@ -4225,7 +4444,7 @@ function checkView() {
   html += F.slots ? slotFiles() : F.tables.map(tableCard).join('') + morePicker('+ 파일 더하기');
   if (F.unknown.length) html += head('어느 종목인가요?', '파일에 이름만 적혀 있어 찾지 못한 종목입니다. 종목코드(국내 6자리)나 미국 티커를 적어 주세요. 다음부터는 기억합니다.') + F.unknown.map(u => card(`<b>${esc(u.name)}</b> <span class="yr-sub">거래 ${u.n}건${u.seen[0] ? ` · 단가 ${fmtPx(u.seen[0].price, u.cur === 'USD' ? 'US' : 'KR')}` : ''}</span>`,
     `<input class="bk-in" type="text" data-keep="${esc('n|' + u.id)}" placeholder="${u.cur === 'USD' ? '예: AAPL' : '예: 005930'}" autocapitalize="characters" autocomplete="off" onkeydown="if(event.key==='Enter')this.nextElementSibling.click()">` + btn('이 종목', 'name', u.id, '', true) + btn('넣지 않기', 'skip', u.id))).join('');
-  if (used.length) html += F.shut ? shutView() : (F.anew ? anewView() : F.res.groups.length ? resultView() : clashView()) + divsView() + costsView();
+  if (used.length) html += F.shut ? shutView() : (F.anew ? anewView() : F.res.groups.length ? resultView() : twinAsks()) + divsView() + costsView();
   if (used.length && F.res && F.res.freed) html += `<div class="check-help" style="margin-top:14px">📌 기준점(${esc(shortDate(journalBaseline.date))} 확정)은 해제됩니다. 잠가 둔 기록까지 파일로 다시 계산하고, 파일에 없는 종목은 지금 수량을 그대로 둡니다.</div>`;
   if (stop.length) html += `<div class="check-help" style="margin-top:16px;color:var(--gold)">${stop.map(s => `· ${esc(s)}`).join('<br>')}</div>`;
   if (F.near && F.near === F.note) html += `<div class="notice bk-near" style="margin:16px 0 0">${esc(F.near)}</div>`;
@@ -4234,8 +4453,6 @@ function checkView() {
 // 기록과 함께 지워지는 메모
 const memoOf = list => { const l = [...new Set(list)].filter(e => F.res.memos.has(e)); return l.length ? sub(`함께 지워지는 메모: ${esc(l.map(e => e.desc).join(' / ').slice(0, 200))}`, 'margin:-2px 0 6px;color:var(--gold)') : ''; };
 const warnCard = (title, text, btns) => card(`<b>${title}</b>${sub(text)}`, btns, 'bk-warn');
-// 어느 것이 맞는지 알 수 없는 잔고 파일들
-const clashView = () => F.clash.map(own => warnCard(`'${esc(acctName(homeOf(own[0])))}' 계좌의 잔고 파일 ${own.length}개가 서로 다릅니다`, `${own.map(p => esc(p.x.file)).join(', ')}<br>어느 쪽이 맞는지 알 수 없어 잔고로는 맞추지 않았습니다. 맞는 파일 하나만 남기거나, 다른 날의 잔고이면 기준일을 고쳐 주세요.`)).join('');
 // 다른 계좌에 똑같이 적힌 거래
 function straysView() {
   const { res } = F;
@@ -4265,7 +4482,8 @@ function resultView() {
     const all = pf.filter(s => (s.acct || '') + '|' + clsOf(s) === id).length;
     if (list.length > 1 && list.length >= all * 0.4) warn(`잔고 파일에 없는 ${list.length}종목이 0주가 됩니다`, `${esc(list.slice(0, 6).map(c => c.k.name).join(', '))}${list.length > 6 ? ' 등' : ''}. '${esc(acctName(list[0].k.acct))}' 계좌의 전체 잔고가 맞는지 확인해 주세요.`);
   }
-  html += clashView();
+  const used = [...new Set(F.parts.filter(isUsed).map(homeOf))].map(a => twinNote(a) + bookNote(a)).join('');
+  html += twinAsks() + (used ? card(`<b>함께 넣은 파일</b>${used}`, '') : '');
   const twice = F.parts.filter(p => p.t.type === 'balance' && isUsed(p)).flatMap(p => p.rows.filter(r => r.unsure));
   if (twice.length) warn(`잔고 파일에 두 번 적힌 종목 ${twice.length}개`, `${twice.slice(0, 6).map(r => esc(r.name || r.ticker)).join(', ')}. 어느 줄이 맞는지 알 수 없어 이 종목은 잔고로 맞추지 않았습니다. 수량이 다르면 아래에서 직접 적어 주세요.`);
   for (const h of F.holes.filter(h => !h.soft || (blind && !F.edges.some(e => e.g === h.g && e.cut)))) warn(`'${esc(acctName(h.g.acct))}' ${shortDate(h.from)} ~ ${shortDate(h.to)} ${h.soft ? '거래가 파일에 하나도 없습니다' : '거래는 어느 파일에도 없습니다'}`, `그 기간은 앱에 적힌 기록을 그대로 씁니다. ${h.soft ? `${lackText(h.cut)} 사고판 적이 없으면 그대로 두시면 됩니다.` : '빠진 거래가 있을 수 있으니, 그 기간까지 담아 받은 파일을 더하시면 더 정확합니다.'}`);
@@ -4386,6 +4604,7 @@ async function act(name, el) {
     return again();
   }
   if (name === 'tail') { F.ans.tail.set(id, more); return again(); }
+  if (name === 'twin') { if (more) F.ans.twin.set(id, more); else F.ans.twin.delete(id); return again(); }
   if (name === 'split') { F.ans.split.set(id, el.checked); return again(); }
   if (name === 'held') { F.ans.held.set(id, el.checked); return again(); }
   if (name === 'zero') { for (const i of id.split('\n')) F.ans.zero.set(i, more === '+'); return again(); }
