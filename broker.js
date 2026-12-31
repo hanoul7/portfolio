@@ -2713,7 +2713,9 @@ function planAnew(job) {
     const at = x => { const s = idOf({ ...x, acct: g.acct }); if (!keys.has(s.key)) keys.set(s.key, { ...s, g, cls: g.cls, name: names.get(s.key) || s.name, steps: [], row: null, cuts: [] }); return keys.get(s.key); };
     const keep = x => { out.kept.push(x); at(x.t).steps.push({ day: x.day, app: true, src: x, kind: x.t.type, qty: x.t.qty, by: byOf(x.t), price: x.t.price, fx: x.t.avgFx || fxOf(x) }); };
     const rowIn = (b, k) => b.rows.find(r => idOf({ ...r, acct: g.acct }).key === k.key), farPrice = (t, day) => { const now = closeAt(hist, idOf(t), day), was = priceOn(hist, idOf(t), addDay(day, -1)); return now > 0 && [now, was || now].every(c => Math.abs(Math.log(t.price / c)) > 0.1); };   // farPrice = 단가가 그날 시세와 크게 다르다
-    const lead = g.stated ? g.spans[0][0] : (g.events[0] || { day: '9999' }).day, none = (chain, t) => t.type === 'buy' && (hasSnap(t) ? !(snapOf(t).qty > QTY_EPS) : t === chain[0].t);   // lead = 파일이 담은 첫날, none = 앱에 없던 종목을 산 기록인지
+    const lead = g.stated ? g.spans[0][0] : (g.events[0] || { day: '9999' }).day;   // 파일이 담은 첫날
+    // 앱에 없던 종목을 산 기록인지. 그 앞에 있는 것이 지난번에 파일로 새로 만들며 넣은 '시작 잔고'와 그때부터 수량에 세지 않는 기록뿐이어도 그렇다
+    const none = (chain, t) => { const i = chain.findIndex(x => x.t === t); return t.type === 'buy' && ((hasSnap(t) ? !(snapOf(t).qty > QTY_EPS) : !i) || (i > 0 && chain.slice(0, i).every(x => x.t.start || x.t.noEffect))); };
     // 예전부터 가지고 있던 주식을 앱에 '매수'로 적어 둔 것은 그날의 거래가 아니다: 단가가 그날 시세와 크게 다르거나, 시작 잔고의 수량·평단과 같다
     const isOpening = ({ t, day }) => {
       if (t.type !== 'buy') return false;
