@@ -1010,9 +1010,10 @@ const STORE = {
   pf_dividends:        { empty: '[]',   set: splitDivs },
 };
 let checkCache = null;      // 수량 점검 결과 — 데이터가 바뀌면 버린다
-let storeFailedAt = 0, storeFails = 0;
+let storeFailedAt = 0, storeFails = 0, trying = false;   // trying = 저장하지 않고 미리 계산해 보는 중 (tryOut)
 function writeStore(key, value) {
   if (key !== 'pf_daily_pnl') checkCache = null;
+  if (trying) return;
   try {
     if (value === null) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify(value));
@@ -1027,6 +1028,7 @@ function writeStore(key, value) {
 }
 function pullFromStorage() {
   let changed = false;
+  if (trying) return changed;
   for (const [key, { empty, set }] of Object.entries(STORE)) {
     const raw = localStorage.getItem(key);
     if (key in storeRaw && raw === storeRaw[key]) continue;
@@ -1080,6 +1082,24 @@ function saveBaseline() { writeStore('pf_journal_baseline', journalBaseline); }
 function saveYears() { writeStore('pf_year_history', yearHistory); }
 function saveDividends() { writeStore('pf_dividends', [...dividends, ...divOff]); }
 function splitDivs(list) { dividends = list.filter(d => !d.off); divOff = list.filter(d => d.off); }
+// 고치면 금액이 어떻게 되는지 저장하지 않고 미리 본다: 복사본에 work를 해 보고 look의 값을 돌려준다. 앱의 데이터는 그대로다
+function tryOut(work, look) {
+  const was = { pf, journalLog, yearAccounts, dailyPnl, journalBaseline, yearHistory, dividends, divOff, px, yearNote, startNote }, keys = new Set(divKeys);
+  trying = true;
+  try {
+    [pf, journalLog, yearAccounts, dailyPnl, journalBaseline, yearHistory, dividends, divOff] = JSON.parse(JSON.stringify([pf, journalLog, yearAccounts, dailyPnl, journalBaseline, yearHistory, dividends, divOff]));
+    px = { ...px };
+    yearNote = [];
+    startNote = [];
+    work();
+    return look();
+  } finally {
+    ({ pf, journalLog, yearAccounts, dailyPnl, journalBaseline, yearHistory, dividends, divOff, px, yearNote, startNote } = was);
+    for (const k of [...divKeys]) if (!keys.has(k)) divKeys.delete(k);
+    trying = false;
+    checkCache = null;
+  }
+}
 
 // 종목명만 갱신 — 이름이 실제로 바뀐 때만, 최신 보유 목록 위에 저장한다. names = { 'KR:005930': '삼성전자' }
 function applyNames(names) {
@@ -1612,7 +1632,7 @@ function fixBacks(was, now) {
 // 산 가격을 몰라 작년 말 종가로 시작한 종목(t.guess)의 평단을 직접 고칠 때 함께 옮길 금액. 산 가격을 이제 안 것이지 번 돈이 달라진 것이 아니다
 function blindBack(s, was, now) {
   const set = chainFor(tradeKey(s), journalLog).filter(({ t }) => t.type === 'adjust' && t.move === undefined).pop();
-  if (!set || !set.t.start || !set.t.guess) return {};
+  if (!set || !set.t.start || !set.t.guess || (unlistedOf(s) && noCost(was))) return {};
   const worth = st => st.qty * st.avg * (s.market === 'US' ? st.fx || usdkrw : 1), p = px[s.id], by = cleanQty(now.qty - was.qty), back = Math.round(by * (p ? p.priceKrw : worth(now) / now.qty) - worth(now) + worth(was));
   return back ? { back } : {};
 }
@@ -1847,7 +1867,8 @@ function writeUndo(u) {
   localStorage.removeItem('pf_undo');
   try { localStorage.setItem('pf_undo', JSON.stringify(u)); return true; } catch(e) { return false; }
 }
-// more = { daily: true = 일별 손익까지 통째로 바꾸는 작업(가져오기), 'year' = 새해의 일별 손익을 옮기는 작업(연말 정산), adds: 새 기록을 만드는 작업(증권사 파일 넣기), redo: 되돌리기 직전의 상태 }
+// more = { daily: true = 일별 손익까지 통째로 바꾸는 작업(가져오기), 'year' = 새해의 일별 손익을 옮기는 작업(연말 정산), adds: 새 기록을 만드는 작업(증권사 파일 넣기), redo: 되돌리기 직전의 상태,
+//          shift: { from, to, diff } = from부터 to 전날까지의 일별 손익을 diff만큼 옮긴 작업(겹친 종목 정리) }
 const backupNow = (label, more) => ({ at: Date.now(), label, ...more, data: Object.fromEntries(Object.keys(STORE).map(k => [k, localStorage.getItem(k)])) });
 const keepUndo = async (label, daily, more) => writeUndo(backupNow(label, { daily, ...more })) || !!await confirmFresh('저장 공간이 부족해 되돌리기용 백업을 만들 수 없습니다.\n백업 없이 계속할까요?');
 // 작업이 끝난 상태의 지문을 남긴다 — 그 뒤에 더 바뀐 것이 있는지 되돌릴 때 알려주기 위해
@@ -1874,7 +1895,7 @@ async function undoLast() {
   const more = u.mark === dataMark() && (u.daily || u.redo || !later) ? '' : `\n\n⚠️ 그 뒤에 바꾼 내용도 함께 되돌아갑니다 (${later ? `새로 입력한 거래 ${later}건, ` : ''}기록 수정, 종목 추가·편집, 계좌 금액${'pf_dividends' in u.data ? ', 배당금' : ''} 등).`;
   if (!await confirmFresh(`'${u.label}' ${u.redo ? '작업을 되돌리기 전' : '직전'} 상태로 돌아갈까요?${more}`)) return;
   const days = dailyPnl, settled = yearHistory, divs = dividends;
-  writeUndo(backupNow(u.label, { daily: u.daily, adds: u.adds, redo: !u.redo }));   // 되돌린 것을 다시 물릴 수 있게
+  writeUndo(backupNow(u.label, { daily: u.daily, adds: u.adds, redo: !u.redo, ...(u.shift && { shift: { ...u.shift, diff: -u.shift.diff } }) }));   // 되돌린 것을 다시 물릴 수 있게
   const restore = () => {
     for (const k of Object.keys(STORE)) {
       if (k === 'pf_dividends' && !(k in u.data)) continue;   // 배당금을 넣을 수 없던 때의 백업이면 지금 배당금을 그대로 둔다
@@ -1891,6 +1912,7 @@ async function undoLast() {
     dailyPnl = days.map(d => alive.has(d.journalId) || !links.get(d.date) ? d : { ...d, journalId: links.get(d.date) });
     moveDivs(divs, settled);
     if (u.daily === 'year') alignDaily(settled);
+    if (u.shift) moveDays({ ...u.shift, diff: -u.shift.diff });
     saveDailyPnl();
   } else if (!('pf_dividends' in u.data)) moveDivs([]);
   cleanDailyLinks();
@@ -3121,6 +3143,8 @@ function renderSettle() {
     <button class="yr-tap yr-sub" onclick="openDividends(${v.year})">${v.year}년 배당금 ${sum.div ? '보기' : '넣기'}</button></div>`;
   if (v.mode !== 'done') {
     // 정산하기 전에 볼 것
+    const [twin] = unlTwins();
+    if (twin) html += note(`⚠️ <b>${esc(twin.name)}</b>: ${esc(twinText(twin))}. <b>정산하기 전에 정리해 주세요.</b>`, `<button class="main" onclick="askTwin()"${twinBusy ? ' disabled' : ''}>${twinBusy ? '계산하는 중…' : '눌러서 정리'}</button>`);
     if (v.blank.length || v.needFx) html += missHtml(v);
     if (v.late.length) html += note(`⚠️ 마지막 거래일의 종가가 아직 올라오지 않은 것이 있습니다: ${v.late.map(x => `${esc(x.name)}(${shortDate(x.day)} 종가)`).join(', ')}. 잠시 뒤 다시 불러와 주세요.`, v.blank.length || v.needFx ? '' : '<button onclick="loadCloses(true)">종가 다시 불러오기</button>');
     const unls = due && v.mode === 'new' ? heldItems(Y).filter(x => unlistedOf(x) && x.day && !x.typed && !v.late.some(l => l.key === x.key)) : [];
@@ -3204,6 +3228,12 @@ async function settleYear() {
   if (!v || v.loading) return;
   if (!v.ready) { fillMiss(); return; }   // 종가가 빈 종목이 있다
   if (!settleFresh()) return;
+  const [twin] = unlTwins();
+  if (twin) {
+    const how = await ask(`${twin.name}: 두 번 적혀 있습니다`, [`${twinText(twin)}. 그대로 정산하면 두 번 센 금액으로 정산됩니다.`], [{ label: '먼저 정리하기', value: 'fix', main: true }, { label: '이대로 정산', value: 'go' }, { label: '취소', value: null }]);
+    if (how === 'fix') askTwin();
+    if (how !== 'go' || yr !== v || !v.ready || !settleFresh()) return;
+  }
   if (v.late.length) {
     if (!await ask('마지막 거래일의 종가가 아닌 것이 있습니다', [...v.late.map(x => `· ${x.name}: ${shortDate(x.day)} 종가`), "이 값으로 정산해도 나중에 '다시 계산'으로 고칠 수 있습니다."], [{ label: '네, 이 값으로 정산', value: true, main: true }, { label: '취소', value: false }])) return;
     if (yr !== v || !v.ready || !settleFresh()) return;
@@ -3787,6 +3817,138 @@ async function askUnl() {
   applyPrices({});
 }
 
+// ── 두 번 적힌 비상장 주식 ──
+// 증권사에 들어 있는 비상장 주식(두나무 등)은 그 증권사의 잔고 파일에도 나온다. 이미 다른 계좌에 직접 적어 둔 종목이면 같은 주식을 두 번 세게 되고,
+// 잔고에는 산 가격이 없어(0원) 평가금액이 모두 수익으로 잡힌다 → 파일로 들어온 쪽(drop)을 지울지 묻는다. 직접 적은 쪽(keeps)은 그대로 둔다
+// 서로 다른 주식이라고 답하면 직접 적은 카드에 그 계좌를 적어 두고(apart) 다시 묻지 않는다
+const byFile = s => chainFor(tradeKey(s), journalLog).some(({ e, t }) => e.file || t.firm);
+const noCost = s => !(s.avg > 1);   // 산 가격이 비었거나 0원·1원으로 적힌 것
+function sameUnl(drop, keep) {
+  const code = unlistedOf(drop);
+  if (code || unlistedOf(keep)) return code === unlistedOf(keep);
+  // 기준가를 받지 않는 종목은, 한쪽은 이름으로만 적혀 있고 파일로 들어온 쪽은 산 가격도 시세도 없을 때만 이름으로 견준다
+  return keep.market === 'MANUAL' && drop.market === 'KR' && !lastQuotes['KR:' + drop.ticker] && Object.keys(lastQuotes).some(k => k.startsWith('KR:'))
+    && (noCost(drop) || chainFor(tradeKey(drop), journalLog).some(({ t }) => t.guess)) && plainNames(drop.name).some(n => n && plainNames(keep.name).includes(n));
+}
+function unlTwins() {
+  const typed = pf.filter(s => s.qty > 0 && !noCost(s) && (s.market === 'MANUAL' || unlistedOf(s)));
+  return !typed.length ? [] : pf.filter(s => s.qty > 0 && (s.market === 'KR' || unlistedOf(s))).flatMap(drop => {
+    const keeps = typed.filter(s => tradeKey(s) !== tradeKey(drop) && !(s.apart || []).includes(drop.acct || '') && sameUnl(drop, s) && !byFile(s));
+    return keeps.length && (noCost(drop) || byFile(drop)) ? [{ drop, keeps, name: [drop, ...keeps].map(s => s.name).sort((a, b) => a.length - b.length)[0] }] : [];
+  });
+}
+let twinBusy = false;
+const twinText = t => `두 번 적혀 있습니다 (${[...new Set([...t.keeps, t.drop].map(s => s.acct || '미지정'))].join(', ')}). 같은 주식이면 두 번 세고 있는 것입니다`;
+function twinBanner() {
+  const [t] = unlTwins(), bar = (act, text) => `<button class="check-banner" style="margin:0 0 8px" onclick="${act}"${twinBusy ? ' disabled' : ''}>${text}</button>`;
+  if (t) return bar('askTwin()', twinBusy ? '⏳ 지우면 금액이 어떻게 되는지 계산하고 있습니다…' : `⚠️ ${esc(`${t.name}: ${twinText(t)}`)} — 눌러서 정리`);
+  const s = pf.find(s => s.qty > 0 && noCost(s) && unlistedOf(s) && px[s.id]);
+  return s ? bar(`openEditModal('${esc(s.id)}')`, `⚠️ ${esc(stockLabel(s))}: 산 가격이 없어 평가금액 ${fmt(Math.round(px[s.id].priceKrw * s.qty))}원이 모두 수익으로 잡혀 있습니다 — 눌러서 산 가격 적기`) : '';
+}
+// 그 계좌의 시작 금액이 따로 적혀 있는 해들 { a: 계좌, Y: 정산한 해 (올해면 없다), at, pnl, val }. 정산한 해의 다음 해는 정산 결과에서 이어지고, 앱이 기준일의 종가로 계산한 것은 withStarts가 고친다
+const typedStarts = acct => [...yearHistory, null].flatMap((Y, i, all) => {
+  const a = !(Y && Y.skipped) && (Y ? Y.accts : yearAccounts).find(a => (a.name || '') === acct), before = all[i - 1];
+  return !a || (a.from ? a.fromPx : before && !before.skipped) ? [] : [{ a, Y, at: startIn(acct, Y), pnl: Y ? 'prevPnl' : 'yearEndPnl', val: Y ? 'prevEval' : 'yearEndEval' }];
+});
+// '파일로 새로 만들기'가 넣은 시작 잔고 (그날까지의 것)
+const madeStart = (acct, at) => new Map(journalLog.filter(e => e.date <= at).flatMap(e => (e.trades || []).filter(t => t.start && (t.acct || '') === acct).map(t => [tradeKey(t), { ...t, key: tradeKey(t), cost: wonOf(t, usdkrw) }])));
+// 시작 금액에 들어 있는 그 종목의 몫 { v: 평가금액, c: 원가 }. 시작 잔고로 넣은 것이 아니면 들어 있지 않다
+function startShare({ a, at, val }, s, hist) {
+  const key = tradeKey(s), acct = s.acct || '', made = madeStart(acct, at), own = made.get(key);
+  if (!own || !(a[val] > 0)) return { v: 0, c: 0 };
+  const c = Math.round(own.cost);
+  if (own.guess) return { v: c, c };   // 산 가격을 몰라 그날 종가로 넣은 것
+  const rate = (closeOn(hist && hist['USDKRW:FX'], at) || {}).close || usdkrw, worth = x => valueAt({ ...x, ...closeFor(x, { hist, day: at, rate, close: new Map(), old: null }) }, rate), v = worth(own);
+  const all = new Map([...heldAt(yearOf(at), rate, at).values()].filter(x => x.acct === acct && x.qty > 0).map(x => [x.key, x]));
+  for (const [k, x] of made) all.set(k, x);
+  // 시작 금액에서 다른 종목들을 빼고 남는 것(left)과 가까운 쪽: 그날 종가로 센 금액이거나, 종가를 모르던 때라 산 값 그대로다. 종가를 직접 적었으면 1주의 가격이 원 단위로 떨어진다
+  const left = a[val] - [...all.values()].reduce((n, x) => n + (x.key === key ? 0 : worth(x)), 0), near = Math.abs(left - c) < Math.abs(left - v) ? c : v, per = left / own.qty;
+  return { v: Math.abs(left - near) > 2 && per > v / own.qty / 2 && per < v / own.qty * 2 && Math.abs(per - Math.round(per)) < 0.05 ? Math.round(left) : near, c };
+}
+// 종목 카드와 그 기록을 지우고, 시작 금액과 정산해 둔 해의 연말 보유에서도 그 몫을 뺀다
+function dropTwin(s, hist) {
+  const key = tradeKey(s), parts = typedStarts(s.acct || '').map(b => [b, startShare(b, s, hist)]), busy = inYears;
+  inYears = true;   // 정산한 해는 아래에서 직접 고친다
+  try {
+    withStarts(() => {
+      removeJournalTradesFor(key);
+      if (hasRecords(key)) recordAdjust([adjustTrade(s, ZERO_POS)], `수량 맞춤: ${stockLabel(s)} 0 (두 번 적힌 종목 정리)`); else setHolding(s, ZERO_POS);
+    });
+  } finally { inYears = busy; }
+  for (const [b, { v, c }] of parts) if (v || c) addStart(b, -v, -c);
+  for (const Y of yearHistory.filter(Y => !Y.skipped)) {
+    const next = { ...Y, items: Y.items.filter(x => x.key !== key) };
+    setFlows(next);
+    swapYear(Y, next);
+  }
+  save();
+  saveJournal();
+  saveYears();
+  syncYearAccounts();
+}
+// 지난 날들의 일별 손익을 옮긴다
+function moveDays({ from, to, diff }) { for (const d of dailyPnl) if (d.date >= from && d.date < to) d.value += diff; }
+// 파일로 들어온 비상장 주식은 2027년 1월 1일부터 가격을 받아 세기 시작했다. 그날부터 쌓인 일별 손익에서도 그 몫을 뺀다 (정산한 연말 보유에 든 것은 새해 손익에 거의 영향이 없다)
+function twinDays(s, diff) {
+  const made = Number((String(s.id).match(/^r?(\d{13})/) || [])[1]) || 0, from = [made > 1e12 ? new Date(made).toISOString().slice(0, 10) : '', s.market === 'KR' ? '2027-01-01' : '', settledTo() && dayAfter(settledTo(), 1)].sort().pop(), last = yearHistory[yearHistory.length - 1];
+  return !diff || !from || (last && !last.skipped && last.items.some(x => x.key === tradeKey(s))) ? null : { from, to: new Date().toISOString().slice(0, 10), diff };
+}
+const twinLook = () => {
+  const r = calcYearGain(), won = s => px[s.id] ? px[s.id].priceKrw * s.qty : s.avg * s.qty * (s.market === 'US' ? s.avgFx || usdkrw : 1);
+  return { total: Math.round(pf.reduce((n, s) => n + won(s), 0)), gain: r ? Math.round(r.yearGain) : null, years: yearHistory.filter(Y => !Y.skipped).map(Y => [Y.year, Math.round(yearSum(Y).gain)]) };
+};
+const twinMoves = (a, b) => [...a.years.map(([year, n], i) => [`${year}년 정산 손익`, n, b.years[i][1]]), ['금년 손익', a.gain, b.gain], ['평가 총액', a.total, b.total, true]]
+  .filter(([, x, y]) => x !== null && y !== null && x !== y).map(([name, x, y, plain]) => `· ${name}: ${plain ? fmt(x) + '원' : wonSign(x)} → ${plain ? fmt(y) + '원' : wonSign(y)}`);
+async function askTwin() {
+  if (twinBusy) return;
+  pullFromStorage();
+  const show = () => { render(); renderSettle(); }, find = id => unlTwins().find(t => tradeKey(t.drop) === id), first = unlTwins()[0];
+  if (!first) { show(); return; }
+  const id = tradeKey(first.drop), acct = first.drop.acct || '', books = typedStarts(acct).filter(b => madeStart(acct, b.at).has(id));
+  let hist = null;
+  if (books.length) {   // 시작 금액에 얼마로 들어 있는지 알려면 그날의 종가가 있어야 한다
+    twinBusy = true;
+    show();
+    try { hist = await within(fetchCloses(Math.min(...books.map(b => yearOf(b.at) - (b.a.from ? 1 : 0))), books.flatMap(b => [...madeStart(acct, b.at).values(), ...[...heldAt(yearOf(b.at), usdkrw, b.at).values()].filter(x => x.acct === acct && x.qty > 0)])), 20000); } catch(e) {}
+    twinBusy = false;
+    pullFromStorage();
+    show();
+  }
+  const t = find(id);
+  if (!t) return;
+  const { drop, keeps } = t, p = px[drop.id], from = byFile(drop) ? '증권사 파일로 들어온 것' : '산 가격이 없는 것', one = keeps.some(s => (s.acct || '') === (drop.acct || ''));   // one = 한 계좌 안에서 두 번 적혔다
+  const here = one ? from : `'${drop.acct || '미지정'}' 것`, mine = one ? '직접' : [...new Set(keeps.map(s => `'${s.acct || '미지정'}'`))].join(', ') + '에', same = Math.abs(keeps.reduce((n, s) => n + s.qty, 0) - drop.qty) < QTY_EPS;
+  const was = twinLook(), now = tryOut(() => dropTwin(drop, hist), twinLook), stamp = dataStamp(), sum = x => (x.gain || 0) + x.years.reduce((n, [, v]) => n + v, 0);
+  const how = await ask(`${t.name}: 두 번 적혀 있습니다`, [
+    ...keeps.map(s => `· ${s.acct || '미지정'}: ${fmtQty(s.qty, s.market)}, 산 가격 ${fmtPx(s.avg, s.market)} (직접 적으신 것)`),
+    `· ${drop.acct || '미지정'}: ${fmtQty(drop.qty, drop.market)}, 산 가격 ${noCost(drop) ? '없음' : fmtPx(drop.avg, drop.market)} (${from})`,
+    `같은 주식이면 지금 두 번 세고 있습니다.${noCost(drop) && p && sum(was) - sum(now) > was.total - now.total - drop.qty - 2 ? ` ${here}은 산 가격이 없어 평가금액 ${fmt(Math.round(p.priceKrw * drop.qty))}원이 모두 수익으로 잡혀 있습니다.` : ''}`,
+    `${here}을 지우면 이렇게 바뀝니다. ${mine} 적으신 것은 그대로입니다.`,
+    ...twinMoves(was, now),
+    ...(same ? [] : [`⚠️ 두 기록의 수량이 다릅니다. 지운 뒤에 ${mine} 적으신 수량이 맞는지 봐 주세요.`]),
+  ], [
+    { label: `같은 주식입니다 (${here} 지우기)`, value: 'same', main: true },
+    { label: '서로 다른 주식입니다 (둘 다 두기)', value: 'apart' },
+    { label: '취소', value: null },
+  ]);
+  if (!how) return;
+  pullFromStorage();
+  if (dataStamp() !== stamp) { show(); alert('답하는 사이 저장된 내용이 바뀌어, 아직 아무것도 고치지 않았습니다.\n다시 눌러 주세요.'); return; }
+  if (how === 'apart') {
+    for (const s of pf) if (keeps.some(k => k.id === s.id)) s.apart = [...new Set([...(s.apart || []), drop.acct || ''])];
+    save();
+    show();
+    return;
+  }
+  const shift = twinDays(drop, now.gain === null || was.gain === null ? 0 : now.gain - was.gain);
+  if (!await keepUndo('두 번 적힌 종목 정리', undefined, shift && { shift })) return;
+  takeYearNote();
+  if (!saveTogether(() => { dropTwin(drop, hist); if (shift) { moveDays(shift); saveDailyPnl(); } snapshotDailyPnl(); }, '정리하지')) return;
+  sealUndo();
+  show();
+  await ask(`${t.name}: ${here}을 지웠습니다`, [`이제 ${mine} 적으신 ${keeps.map(s => fmtQty(s.qty, s.market)).join(', ')}만 셉니다.`, ...twinMoves(was, twinLook()), ...takeYearNote(), "되돌리시려면 📔 일지 → 🔍 수량 점검의 '되돌리기'를 눌러 주세요."], [{ label: '확인', value: true, main: true }]);
+}
+
 // ── 시세 ──
 // 시세 항목(px)에는 등락 기준 두 가지가 늘 함께 들어 있다: prevClose·day(그 장의 날짜)와 midnight·today(그 0시의 날짜)
 let lastQuotes = {};   // 'KR:005930' → 마지막으로 받은 시세 (며칠 안에 다 판 종목도 들어 있다)
@@ -4275,7 +4437,7 @@ function renderSummary() {
         </div>
       </div>`;
     }
-    area.innerHTML = settleBanner() + keyBanner() + unlBanner() + divBanner() + html;
+    area.innerHTML = twinBanner() + settleBanner() + keyBanner() + unlBanner() + divBanner() + html;
     // 손익 계좌가 없으면 세후 실제 손익을 알 수 없으므로 총 손익을 한 줄로 넓힌다
     const card = document.getElementById('net-card'), value = document.getElementById('s-net');
     card.hidden = !yearAccounts.length;
@@ -7579,6 +7741,7 @@ async function renameAcct(oldName) {
   const had = new Set(runCheck().diff.filter(it => it.acct === oldName).map(it => it.ticker));
   // 보유 종목·연간 손익·거래 기록·기준점의 계좌명을 모두 함께 바꾼다
   for (const s of pf) if ((s.acct || '') === oldName) s.acct = name;
+  for (const s of pf) if (s.apart) s.apart = s.apart.map(a => a === oldName ? name : a);
   for (const a of yearAccounts) if ((a.name || '') === oldName) a.name = name;
   renameYearAcct(oldName, name);
   save();
