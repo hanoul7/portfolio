@@ -540,6 +540,10 @@ input[data-ya]::placeholder { font-size: 11px; }
 .yr-tap { border: none; border-bottom: 1px dashed var(--text3); background: none; color: var(--text2); font: inherit; padding: 2px 0; cursor: pointer; }
 .yr-tap.warn { color: var(--gold); border-color: var(--gold); font-weight: 600; }
 .yr-tap.yr-sub { font-size: 11px; color: var(--text2); }
+.yr-tap.need { border: 1px solid var(--gold); border-radius: 8px; padding: 4px 10px; font-size: 12px; }
+.yr-miss { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.yr-miss > b { flex: 1; min-width: 0; }
+.yr-miss .q-box { flex: none; width: 150px; text-align: right; }
 .yr-up { color: var(--up); }
 .yr-down { color: var(--down); }
 .btn-primary:disabled { opacity: 0.4; cursor: default; }
@@ -2810,7 +2814,8 @@ function baselineShift(Y, sign) {
 
 // ── 연말 정산 화면 ──
 // yr = { year, mode: 'new'(정산 전) | 'redo'(다시 계산) | 'done'(결과), hist, got: 종가를 부른 때, live: 화면을 연 때의 환율, loading,
-//        close: 직접 넣은 종가, qty: 직접 넣은 수량, fx: 직접 넣은 환율, flow: 새로 넣은 돈을 거래 기록으로 계산할지 고른 계좌, out: 화면에 보이는 결과 }
+//        close: 직접 넣은 종가, qty: 직접 넣은 수량, fx: 직접 넣은 환율, flow: 새로 넣은 돈을 거래 기록으로 계산할지 고른 계좌, out: 화면에 보이는 결과,
+//        text: 종가를 찾지 못한 종목의 칸에 적고 있는 글자, filled: 그 칸으로 넣은 것들 {name, market}, priced: 그 종가를 지금 가격으로도 넣은 종목 }
 // yrKept = 정산하지 않고 닫은 화면에 직접 넣어 둔 값 { year, mode, got, stamp, typed } — 다시 열면 이어서 쓴다
 let yr = null, yrKept = null;
 const settleDue = () => { const y = openYear(); return (pf.length || yearAccounts.length) && Date.now() >= opensAt(y) ? y : 0; };
@@ -2843,7 +2848,7 @@ async function fetchCloses(year, items, fresh) {
     }
     await Promise.all(jobs);
   }
-  for (const c of un) if (!hist[c + ':UN'] && unl.q[c]) hist[c + ':UN'] = { closes: unl.q[c].closes };   // 새로 받지 못한 비상장은 이 기기에 적어 둔 기준가로
+  for (const c of un) if (unl.q[c]) hist[c + ':UN'] = { closes: { ...unl.q[c].closes, ...(hist[c + ':UN'] || {}).closes } };   // 비상장은 이 기기에 적어 둔 기준가와 합친다 (새로 받지 못했거나 하루치만 왔을 때)
   return hist;
 }
 // 그해 마지막 거래일의 종가가 아닌 종목과 환율 (아직 올라오지 않았거나 거래가 없었음)
@@ -2868,10 +2873,10 @@ function closeFor(x, v) {
     return { close: Math.round(gram * (Math.abs(p - 1) >= 0.01 ? p : 1)), day: intl.day };
   }
   if (x.market === 'MANUAL') {
-    const card = holdingsOf(x.key)[0];
-    return (!(card && card.ownPrice) && on(unlistedOf(x) + ':UN')) || (old ? kept : card && card.manualPrice > 0 ? { close: card.manualPrice } : {});
+    const card = holdingsOf(x.key)[0], own = card && card.manualPrice > 0 ? { close: card.manualPrice } : null;
+    return (!(own && card.ownPrice) && on(unlistedOf(x) + ':UN')) || (old ? kept : own || {});
   }
-  return on(x.ticker + ':' + x.market) || kept;
+  return on(x.ticker + ':' + x.market) || on(unlistedOf(x) + ':UN') || kept;
 }
 // 화면에 보여줄 정산 결과를 지금 데이터로 계산한다 (저장하지 않음)
 function buildYear(v) {
@@ -2951,7 +2956,7 @@ function openSettle(year = openYear()) {
 // typed = 처음부터 넣어 둘 값
 function showSettle(year, mode, typed) {
   const k = yrKept && yrKept.year === year && yrKept.mode === mode && (mode === 'new' || yrKept.stamp === dataStamp()) ? yrKept : { typed };
-  yr = { year, mode, live: usdkrw, got: k.got, close: new Map(), qty: new Map(), flow: new Map(), fx: 0, ...k.typed };
+  yr = { year, mode, live: usdkrw, got: k.got, close: new Map(), qty: new Map(), flow: new Map(), text: new Map(), fx: 0, ...k.typed };
   document.getElementById('settle-modal').classList.add('open');
   document.querySelector('#settle-modal .modal').scrollTop = 0;
   if (mode === 'done') renderSettle(); else loadCloses();
@@ -2976,7 +2981,7 @@ async function loadCloses(again) {
   const v = yr, due = Date.now() >= opensAt(v.year);
   if (staleCloses(v)) {
     v.cleared = v.cleared || v.close.size > 0 || v.fx > 0;   // 미리보기에서 직접 넣은 종가·환율도 연말 값이 아닐 수 있다
-    Object.assign(v, { hist: null, close: new Map(), fx: 0 });
+    Object.assign(v, { hist: null, close: new Map(), fx: 0, text: new Map(), filled: null });
   }
   const had = v.hist || {};
   v.loading = true;
@@ -3009,6 +3014,46 @@ async function editSettle(btn, what) {
   else if (blank) v.close.delete(priceKey(x));
   else v.close.set(priceKey(x), n);
   renderSettle();
+}
+// 종가나 환율을 찾지 못하면 정산할 수 없다 → 알리는 자리에서 바로 적는다. 종목코드가 없는 종목은 앱의 지금 가격을 미리 적어 둔다
+function missHtml(v) {
+  const sets = new Map();
+  for (const x of v.blank) sets.set(priceKey(x), [...(sets.get(priceKey(x)) || []), x]);
+  const list = [...sets].map(([key, xs]) => {
+    const x = xs[0], card = holdingsOf(x.key)[0], now = card && px[card.id] ? px[card.id].priceLocal : 0, own = x.market === 'MANUAL' && now > 0;
+    return { key, name: x.name, market: x.market, sub: fmtQty(xs.reduce((n, i) => n + i.qty, 0), x.market), unit: x.market === 'US' ? '달러' : '원', own, value: own ? fmtNum(now) : '', hint: now > 0 ? `지금 ${fmtPx(now, x.market)}` : '종가' };
+  });
+  if (v.needFx) list.push({ key: 'fx', name: '연말 환율', market: 'KR', sub: '원/달러', unit: '원', value: '', hint: '환율' });
+  const names = v.blank.length ? `종가를 찾지 못한 종목이 있습니다: ${[...new Set(v.blank.map(x => esc(x.name)))].join(', ')}. ` : '', some = list.some(x => x.own);
+  return `<div class="check-item" id="settle-miss">⚠️ ${v.needFx ? '연말 환율을 찾지 못했습니다. ' : ''}${names}<b>여기에 적고 '넣기'를 눌러 주세요.</b>${v.blank.length ? `<div class="yr-sub">${some ? '앱의 지금 가격을 적어 두었습니다. 12월 31일 종가가 맞으면 그대로 누르세요. ' : ''}넣기 전에는 위 금액에 이 종목의 평가손익이 빠져 있습니다.</div>` : ''}
+    ${list.map(x => `<label class="yr-miss"><b>${esc(x.name)} <span class="yr-sub">${x.sub}</span></b><input class="q-box" data-comma data-miss="${esc(x.key)}" data-name="${esc(x.name)}" data-market="${x.market}" inputmode="decimal" autocomplete="off" value="${esc(v.text.has(x.key) ? v.text.get(x.key) : x.value)}" placeholder="${esc(x.hint)}" oninput="if (yr) yr.text.set(this.dataset.miss, this.value)" onkeydown="if (event.key === 'Enter') { event.preventDefault(); fillMiss(); }"><span>${x.unit}</span></label>`).join('')}
+    <div class="form-err" id="settle-miss-err" style="margin:6px 0 0;text-align:right"></div>
+    <div class="check-btns"><button class="main" onclick="fillMiss()">넣기</button><button onclick="loadCloses(true)">종가 다시 불러오기</button></div></div>`;
+}
+// 적어 둔 값을 넣고 다시 계산해 보여 준다. 아직 빈칸이 있으면 그 칸으로 데려간다
+function fillMiss() {
+  const v = yr;
+  if (!v) return;
+  for (const el of document.querySelectorAll('#settle-miss input')) {
+    const n = commaVal(el), { miss: key, name, market } = el.dataset;
+    if (!(n > 0)) continue;
+    if (key === 'fx') v.fx = n; else v.close.set(key, n);
+    v.text.delete(key);
+    (v.filled = v.filled || new Map()).set(key, { name, market });
+  }
+  renderSettle();
+  const left = document.querySelector('#settle-miss input');
+  if (!left) { document.querySelector('#settle-modal .modal').scrollTop = 0; return; }
+  document.getElementById('settle-miss-err').textContent = left.value.trim() ? '0보다 큰 숫자로 적어 주세요' : '빈칸을 채워야 정산할 수 있습니다';
+  left.scrollIntoView({ block: 'center' });
+  left.focus({ preventScroll: true });
+}
+// 앱에 가격이 없던 비상장 종목은 정산하며 적은 종가를 지금 가격으로도 넣는다 — 그러지 않으면 새해 손익이 그 종목의 평가손익만큼 틀린다
+function keepTypedPx(Y) {
+  const list = heldItems(Y).filter(x => x.typed && x.market === 'MANUAL').flatMap(x => holdingsOf(x.key).filter(s => !manualPx(s)).map(s => [s, x.close]));
+  for (const [s, close] of list) s.manualPrice = close;
+  if (list.length) save();
+  return [...new Set(list.map(([s]) => s.name))];
 }
 // 직접 넣은 종가·환율(또는 수량)을 지우고 조회한 값(기록으로 구한 수량)을 쓴다
 function dropTyped(what) {
@@ -3048,7 +3093,7 @@ function renderSettle() {
   const Y = v.mode === 'done' ? old : buildYear(v), sum = yearSum(Y), next = v.year + 1, due = Date.now() >= opensAt(v.year), last = yearHistory[yearHistory.length - 1] === old;
   const won = n => `<span class="${n >= 0 ? 'yr-up' : 'yr-down'}">${fmtSign(Math.round(n))}원</span>`;
   const pct = (gain, base) => base > 0 ? ` <span class="${gain >= 0 ? 'yr-up' : 'yr-down'}">(${gain >= 0 ? '+' : ''}${(gain / base * 100).toFixed(2)}%)</span>` : '';
-  const tap = (text, what, warn) => v.mode === 'done' ? text : `<button class="yr-tap${warn ? ' warn' : ''}" onclick="editSettle(this,'${what}')">${text}</button>`;
+  const tap = (text, what, warn) => v.mode === 'done' ? text : `<button class="yr-tap${warn ? ' warn' : ''}${warn && /넣기$/.test(text) ? ' need' : ''}" onclick="editSettle(this,'${what}')">${text}</button>`;
   const note = (text, btns = '') => `<div class="check-item">${text}${btns ? `<div class="check-btns">${btns}</div>` : ''}</div>`;
   const sessions = `${v.year}년 마지막 종가(국내 ${shortDate(lastSession('KR', v.year))}, 미국 ${shortDate(lastSession('US', v.year))})`;
   let html = `<div class="modal-title" style="margin-bottom:8px">${v.year}년 연말 정산${v.mode === 'new' && !due ? ' 미리보기' : v.mode === 'redo' ? ' 다시 계산' : v.mode === 'done' ? ' 결과' : ''}</div>`;
@@ -3057,12 +3102,15 @@ function renderSettle() {
     const late = lateItems(Y), odd = [...late.map(x => `${esc(x.name)}(${shortDate(x.day)} 종가)`), ...heldItems(Y).filter(x => x.typed).map(x => `${esc(x.name)}(직접 입력)`), ...(usesFx(Y) && Y.fxTyped ? ['환율(직접 입력)'] : [])];
     html += `<div class="check-help">${localDay(new Date(Y.at))}에 ${sessions}로 정산했습니다.${odd.length ? ` 다음은 다른 값을 썼습니다: ${odd.join(', ')}.` : ''}${last && late.length ? " 마지막 종가가 올라온 뒤에 '다시 계산'을 누르면 고칠 수 있습니다." : ''}</div>`;
     if (v.just) html += `<div class="notice">✓ ${v.year}년을 정산했습니다. 보유 수량과 평단은 그대로이고, 금년 손익은 ${next}년 것으로 새로 시작했습니다.<br>마감 뒤에 움직인 가격과 환율은 ${next}년 손익으로 바로 잡힙니다.<br>정산 결과는 이 기기에만 저장되니 💾 내보내기로 백업해 두세요.</div>`;
+    if ((v.priced || []).length) html += `<div class="notice">앱에 가격이 없던 종목(${v.priced.map(esc).join(', ')})은 적어 주신 종가를 지금 가격으로도 넣었습니다. 가격이 바뀌면 '종목 편집'에서 고쳐 주세요.</div>`;
   } else if (v.mode === 'redo') {
     html += '<div class="check-help">지금 기록으로 그해 마지막 날의 보유를 다시 구해 계산했습니다. 아래 버튼을 누르기 전에는 바뀌지 않습니다.</div>';
   } else {
     html += `<div class="check-help">${due ? `${sessions}로 계산했습니다. 종목별 수량이 증권사의 12월 31일 잔고와 같은지 확인한 뒤 눌러 주세요. 보유 수량과 평단은 그대로 이어지고, 손익만 ${next}년 것으로 새로 시작합니다.`
       : `${next}년 1월 1일 아침 7시(미국 장이 끝난 뒤)부터 정산할 수 있습니다. 지금은 가장 최근 종가로 미리 계산해 본 것이고, 아무것도 바뀌지 않습니다.`}</div>`;
   }
+  const put = v.loading || v.mode === 'done' ? [] : [...(v.filled || [])].filter(([k]) => k === 'fx' ? v.fx : v.close.has(k)).map(([k, x]) => `${esc(x.name)} ${k === 'fx' ? fmtNum(v.fx) + '원' : fmtPx(v.close.get(k), x.market)}`);
+  if (put.length) html += `<div class="notice">✓ 넣어서 다시 계산했습니다: <b>${put.join(', ')}</b>.${v.blank.length || v.needFx ? ' 남은 칸도 채워 주세요.' : v.ready ? '<br>금액을 확인하고 아래 버튼을 눌러 주세요.' : ''}</div>`;
   if (v.undone) html += '<div class="notice">정산을 취소했습니다. 지난해 손익과 그 뒤의 손익이 다시 하나로 합쳐졌습니다.</div>';
   if (v.loading) { el.innerHTML = html + '<div style="text-align:center;padding:40px 0;color:var(--text3);font-size:13px">종가를 불러오는 중…</div><button class="btn-secondary" onclick="closeSettle()">닫기</button>'; return; }
 
@@ -3073,8 +3121,10 @@ function renderSettle() {
     <button class="yr-tap yr-sub" onclick="openDividends(${v.year})">${v.year}년 배당금 ${sum.div ? '보기' : '넣기'}</button></div>`;
   if (v.mode !== 'done') {
     // 정산하기 전에 볼 것
-    if (v.blank.length || v.needFx) html += note(`⚠️ ${v.needFx ? '연말 환율을 찾지 못했습니다. ' : ''}${v.blank.length ? `종가를 찾지 못한 종목이 있습니다: ${v.blank.map(x => esc(x.name)).join(', ')}. ` : ''}아래 목록에서 직접 넣어 주세요.`, '<button onclick="loadCloses(true)">종가 다시 불러오기</button>');
+    if (v.blank.length || v.needFx) html += missHtml(v);
     if (v.late.length) html += note(`⚠️ 마지막 거래일의 종가가 아직 올라오지 않은 것이 있습니다: ${v.late.map(x => `${esc(x.name)}(${shortDate(x.day)} 종가)`).join(', ')}. 잠시 뒤 다시 불러와 주세요.`, v.blank.length || v.needFx ? '' : '<button onclick="loadCloses(true)">종가 다시 불러오기</button>');
+    const unls = due && v.mode === 'new' ? heldItems(Y).filter(x => unlistedOf(x) && x.day && !x.typed && !v.late.some(l => l.key === x.key)) : [];
+    if (unls.length) html += note(unls.map(x => `${esc(unls.length > 1 ? stockLabel(x) : x.name)} ${fmtQty(x.qty, x.market)}: ${shortDate(x.day)} 기준가 <b>${fmtPx(x.close, x.market)}</b>으로 계산했습니다 (평가손익 ${won(valueAt(x, Y.fx) - x.cost)})`).join('<br>'));
     if (v.other.length) html += note(`직접 넣은 값이 조회한 종가와 다릅니다: ${v.other.map(x => `${esc(x.name)} ${fmtPx(x.typed, x.market)} (${shortDate(x.day)} 종가 ${fmtPx(x.close, x.market)})`).join(', ')}`, '<button onclick="dropTyped()">조회한 종가로 바꾸기</button>');
     if (v.fixed.length) html += note(`직접 넣은 수량으로 계산했습니다: ${v.fixed.map(x => `${esc(stockLabel(x))} ${fmtQty(v.qty.get(x.key), x.market)} (기록으로는 ${x.fresh ? '없던 것' : fmtQty(x.qty, x.market)})`).join(', ')}`, `<button onclick="dropTyped('qty')">기록대로 바꾸기</button>`);
     if (v.cleared) html += note('미리보기에서 직접 넣었던 종가·환율은 연말 값이 아닐 수 있어 지우고 새로 불러왔습니다. 필요하면 다시 넣어 주세요.');
@@ -3100,8 +3150,9 @@ function renderSettle() {
     v.same = !lines.length;
     html += note(v.same ? '저장된 결과와 달라진 것이 없습니다.' : lines.join('<br>'));
   }
-  if (v.mode === 'new') html += `<button class="btn-primary" onclick="settleYear()"${v.ready ? '' : ' disabled'}>${v.year}년 정산하고 ${next}년 시작하기</button>`;
-  if (v.mode === 'redo') html += `${v.same ? '' : `<button class="btn-primary" onclick="settleYear()"${v.ready ? '' : ' disabled'}>이 값으로 고치기</button>`}<button class="btn-secondary" onclick="leaveYear()">그대로 두기</button>`;
+  const off = v.ready || due ? '' : ' disabled';   // 정산할 때가 됐으면 빈 종가가 있어도 누를 수 있다 — 누르면 그 칸으로 데려간다
+  if (v.mode === 'new') html += `<button class="btn-primary" onclick="settleYear()"${off}>${v.year}년 정산하고 ${next}년 시작하기</button>`;
+  if (v.mode === 'redo') html += `${v.same ? '' : `<button class="btn-primary" onclick="settleYear()"${off}>이 값으로 고치기</button>`}<button class="btn-secondary" onclick="leaveYear()">그대로 두기</button>`;
 
   // 계좌별 + 종목별
   html += '<div class="check-title">계좌별</div>';
@@ -3150,10 +3201,17 @@ function settleFresh() {
 }
 async function settleYear() {
   const v = yr;
-  if (!v || !v.ready || !settleFresh()) return;
-  if (v.late.length && !await confirmFresh(`마지막 거래일의 종가가 아닌 것이 있습니다.\n${v.late.map(x => `· ${x.name}: ${shortDate(x.day)} 종가`).join('\n')}\n\n이 값으로 정산할까요? 나중에 '다시 계산'으로 고칠 수 있습니다.`)) return;
+  if (!v || v.loading) return;
+  if (!v.ready) { fillMiss(); return; }   // 종가가 빈 종목이 있다
+  if (!settleFresh()) return;
+  if (v.late.length) {
+    if (!await ask('마지막 거래일의 종가가 아닌 것이 있습니다', [...v.late.map(x => `· ${x.name}: ${shortDate(x.day)} 종가`), "이 값으로 정산해도 나중에 '다시 계산'으로 고칠 수 있습니다."], [{ label: '네, 이 값으로 정산', value: true, main: true }, { label: '취소', value: false }])) return;
+    if (yr !== v || !v.ready || !settleFresh()) return;
+  }
   if (!await keepUndo(`${v.year}년 연말 정산`, 'year')) return;
+  let priced = [];
   const Y = v.out, ok = saveTogether(() => {
+    priced = keepTypedPx(Y);
     if (v.mode === 'new') { closeYear({ ...Y, at: Date.now() }); return; }
     const from = [...yearHistory];
     swapYear(yearHistory.find(y => y.year === v.year), Y);
@@ -3164,7 +3222,8 @@ async function settleYear() {
   if (!ok) return;
   sealUndo();
   yrKept = null;
-  yr = { year: v.year, mode: 'done', just: v.mode === 'new' };
+  yr = { year: v.year, mode: 'done', just: v.mode === 'new', priced };
+  if (priced.length) applyPrices({});
   afterSettle();
 }
 // 여러 값을 함께 바꾸는 일(정산, 증권사 파일 넣기). 하나라도 저장되지 않으면(저장 공간 부족) 모두 처음으로 되돌리고 false
@@ -3639,10 +3698,13 @@ function closeInvestorFlowDetail() { document.getElementById('investor-flow-moda
 // ── 비상장 주식 시세 ──
 // 종목코드가 없는 비상장 주식도 네이버페이 비상장(옛 증권플러스 비상장)에서 거래되는 것은 기준가를 받는다. 기준가 = 그날 거래의 평균으로, 영업일(장은 오전 7시~오후 7시)마다 오후 7시쯤 한 번 나온다.
 // 하루 한 번 뒤에서 받아 이 기기에 적어 두므로 다른 시세를 기다리게 하지 않는다. 받지 못하면 전에 받은 값을 날짜와 함께 그대로 쓴다
-const UNLISTED = new Map(Object.entries({ 두나무: '389930', 무신사: '458860', 야놀자: '350920', 컬리: '408480', 오아시스: '370190', 빗썸: '341650', 넷마블몬스터: '214490', 셀메드: '238930', 케이솔루션: '413490', 에너진: '403680', 메타빌드: '469270', 오리온이엔씨: '416920', 에스엠랩: '419350', 에코윈: '149990', 아이월드제약: '323530', 솔젠트: '145730' }));
+const UNLISTED = new Map(Object.entries({ 두나무: '389930', 업비트: '389930', dunamu: '389930', 무신사: '458860', 야놀자: '350920', 컬리: '408480', 오아시스: '370190', 빗썸: '341650', 넷마블몬스터: '214490', 셀메드: '238930', 케이솔루션: '413490', 에너진: '403680', 메타빌드: '469270', 오리온이엔씨: '416920', 에스엠랩: '419350', 에코윈: '149990', 아이월드제약: '323530', 솔젠트: '145730' }));
 const DUNAMU = { market: 'MANUAL', name: '두나무' }, UNL_OPEN = 19 * 60 + 10;
-const plainName = s => normName(s).replace(/주식회사|㈜|비상장(주식)?|\([^)]*\)/g, '');   // '두나무(주)', '주식회사 두나무', '두나무 비상장' → '두나무'
-const unlistedOf = s => s.market === 'MANUAL' ? UNLISTED.get(plainName(s.name)) || UNLISTED.get(plainName(s.ticker)) || '' : '';
+// '두나무(주)', '주식회사 두나무', '두나무 보통주', '비상장 (두나무)' → '두나무'. 괄호 밖의 이름을 먼저 보고, 없으면 괄호 안을 본다
+const plainNames = s => { const n = normName(String(s || '').normalize('NFKC')).replace(/\(주\)|주식회사|비상장|장외|보통주|주식/g, ''), cut = /[(\[]([^)\]]*)[)\]]?/g; return [n.replace(cut, ''), ...[...n.matchAll(cut)].map(m => m[1])].map(x => x.replace(/[^가-힣a-z0-9]/g, '')); };
+const unlNamed = s => [s.name, s.ticker].flatMap(plainNames).map(n => UNLISTED.get(n)).find(Boolean) || '', unlCoded = new Set(UNLISTED.values());
+// 비상장 종목의 코드. 증권사 파일로 들어와 국내 종목(코드 389930)으로 저장된 것도 알아본다
+const unlistedOf = s => s.market === 'MANUAL' || s.market === 'KR' ? (unlCoded.has(s.ticker) ? s.ticker : unlNamed(s)) : '';
 let unl = { at: 0, q: {} }, unlJob = false, unlTried = 0, unlFail = false;   // at = 마지막으로 받은 때, q = { 코드: { date, closes: {날짜: 기준가}, last: 마지막 거래 {price, at}, now: 장중에 받은 그때까지의 평균 {price, at} } }
 try { const v = JSON.parse(localStorage.getItem('pf_unlisted')); if (v && v.q) unl = v; } catch(e) {}
 const unlCodes = () => [...new Set([DUNAMU, ...pf].map(unlistedOf).filter(Boolean))];
@@ -3731,6 +3793,8 @@ let lastQuotes = {};   // 'KR:005930' → 마지막으로 받은 시세 (며칠 
 // 종목코드가 없는 종목의 가격: 비상장 기준가를 쓰고, 없거나 직접 넣은 가격을 쓰기로 했으면(ownPrice) 넣은 가격(manualPrice)
 const typedPx = s => s.manualPrice > 0 ? { priceKrw: s.manualPrice, priceLocal: s.manualPrice, prevClose: s.manualPrice, midnight: s.manualPrice, name: s.name } : null;
 const manualPx = s => (s.ownPrice && typedPx(s)) || unlPx(s) || typedPx(s);
+// 받은 시세(part)에서 그 종목의 것. 국내 종목으로 저장된 비상장 주식은 시세가 온 적이 없으면 기준가
+const quoteFor = (s, part) => { const k = s.market + ':' + s.ticker; return s.market === 'MANUAL' ? manualPx(s) : part[k] || (!lastQuotes[k] && unlistedOf(s) ? unlPx(s) : null); };
 // 최근 열흘의 매수·매도 (계좌+종목별). session = 그 거래가 들어 있는 장의 날짜
 function recentTrades() {
   const from = kstDay(Date.now() - 10 * 864e5), map = new Map();
@@ -3784,7 +3848,7 @@ async function fetchPrices(jobs) {
 function applyPrices(part) {
   Object.assign(lastQuotes, part);
   for (const s of pf) {
-    const p = s.market === 'MANUAL' ? manualPx(s) : part[s.market + ':' + s.ticker];
+    const p = quoteFor(s, part);
     if (p) px[s.id] = p;
   }
   render();
@@ -3805,7 +3869,7 @@ async function refreshAll() {
     const got = await within(fetchPrices(quoteJobs()), 25000) || {};
     let ok = 0, fail = 0;
     for (const s of pf) {
-      const p = s.market === 'MANUAL' ? manualPx(s) : got[s.market + ':' + s.ticker];
+      const p = quoteFor(s, got);
       if (p) ok++; else fail++;
       // 한글 종목명을 받았으면 영문명을 덮어쓴다. 코드뿐이던 것은 받은 이름(NAVER, KODEX 200)을 그대로 쓴다
       if (s.market === 'KR' && p && p.name && p.name !== s.name && (/[가-힣]/.test(p.name) || !s.name || s.name === s.ticker)) names['KR:' + s.ticker] = p.name;
@@ -3867,7 +3931,7 @@ function buildDay() {
     let cost = sum(buys, money), held = cleanQty(s.qty - sum(buys, qty) + sum(sells, qty));
     if (held < 0) { cost *= (s.qty + sum(sells, qty)) / sum(buys, qty); held = 0; }   // 산 기록이 보유보다 많으면 보유한 만큼만 산 것으로 본다
     const known = (!!p || !s.qty) && (base > 0 || !held);
-    const row = { id, market: s.market, acct: s.acct || '', name: s.name || s.ticker, p, known, live: s.market !== 'MANUAL' || !!(p && p.auto), sold: !id, traded: deals.length > 0,
+    const row = { id, market: p && p.auto ? 'MANUAL' : s.market, acct: s.acct || '', name: s.name || s.ticker, p, known, live: s.market !== 'MANUAL' || !!(p && p.auto), sold: !id, traded: deals.length > 0,
       pnl: known ? Math.round((s.qty * (p ? p.priceLocal : 0) + sum(sells, money) - cost - held * base) * fx) : 0,
       base: known ? (held * base + cost) * fx : 0, realized: sum(sells, t => t.realized || 0) };
     rows.push(row);
@@ -4035,7 +4099,7 @@ function renderStockCard(s, totalEval) {
   const cost = usd ? s.avg * (s.avgFx || usdkrw) * s.qty : s.avg * s.qty;
   const badge = s.market === 'GOLD' ? '<span class="badge badge-gold">GOLD</span>'
     : s.market === 'SILVER' ? '<span class="badge" style="background:rgba(160,160,170,0.12);color:#8a8a9a">SILVER</span>'
-    : s.market === 'MANUAL' ? '<span class="badge" style="background:var(--bg4);color:var(--text3)">' + (p && p.auto ? '비상장' : '수기') + '</span>'
+    : s.market === 'MANUAL' || (p && p.auto) ? '<span class="badge" style="background:var(--bg4);color:var(--text3)">' + (p && p.auto ? '비상장' : '수기') + '</span>'
     : s.market === 'KR' ? '<span class="badge badge-kr">KR</span>' : '<span class="badge badge-us">US</span>';
   const metal = s.market === 'GOLD' || s.market === 'SILVER';
   const head = `<button class="del-btn" onclick="event.stopPropagation();delStock('${s.id}')">✕</button>
